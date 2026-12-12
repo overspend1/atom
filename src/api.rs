@@ -3932,6 +3932,7 @@ data: {"type":"message_stop"}
         assert_eq!(full["reasoning"], json!({"effort": "high", "summary": "auto"}));
         assert!(full.get("previous_response_id").is_none());
         assert_eq!(full["tools"][0], json!({
+            "strict": false,
             "type": "function",
             "name": "read",
             "description": "Read a file",
