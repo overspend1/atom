@@ -649,7 +649,7 @@ fn python_description() -> String {
 pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
     let obj = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req});
     let mut d = json!([
-        {"name": "bash", "description": "Run a command in bash (the place for builds, tests, linters, git, package managers and running executables). STRICT RULE — use the dedicated tool first, every time: reading files -> `read`, searching text -> `grep`, listing files -> `glob`, changing files -> `edit`/`write`/`patch`, moving or deleting -> `files`, code intelligence -> `symbol`, data work -> `python`. Those are faster, cheaper, checkpointed and leave LSP diagnostics; bash output is noisier and skips all of that. Work that needs root goes through the `elevate` tool, not `sudo` here. Only two things are refused: a bare `sleep` poll (use `job(id, wait: N)` or a bounded `timeout N bash -c 'until <check>; do sleep 0.2; done'`) and killing your own shell, parent PID or atom (use `job(id, kill: true)`).",
+        {"name": "bash", "description": "Run a command in bash (the place for builds, tests, linters, git, package managers and running executables). STRICT RULE — use the dedicated tool first, every time: reading files -> `read`, searching text -> `grep`, listing files -> `glob`, changing files -> `edit`/`write`/`patch`, moving or deleting -> `files`, code intelligence -> `symbol`, data work -> `python`. Those are faster, cheaper, checkpointed and leave LSP diagnostics; bash output is noisier and skips all of that. Work that needs root goes through the `elevate` tool, not `sudo` here. Use background: true for servers, then job(id: N, kill: true) to stop. No pkill -f cleanup (can match this shell). Jobs notify on completion; use bounded readiness checks, not bare sleeps.",
          "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds (default 120, max 600)"}, "background": {"type": "boolean", "description": "run detached (servers, watchers, long builds); returns a job id"}}), &["command"])},
         {"name": "elevate", "description": "Run a shell command as root. The first call asks the user for their password once in a desktop dialog (pkexec) and installs a session-scoped sudo rule; every later call runs with no prompt, and the rule is removed when atom exits. Use it for system work (package managers, /etc, services, system files) instead of `sudo` inside bash. The command runs in the project directory with root's HOME.",
          "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds (default 120, max 600)"}, "background": {"type": "boolean", "description": "run detached; returns a job id"}}), &["command"])},
@@ -1458,7 +1458,9 @@ fn is_shell_self_kill_depth(cmd: &str, depth: u8) -> Option<&'static str> {
         return None;
     }
     let own_pid = std::process::id().to_string();
-    for seg in split_shell_segments(cmd) {
+    let segments = split_shell_segments(cmd);
+    let compound = segments.len() > 1;
+    for seg in segments {
         let mut idx = strip_cmd_wrappers(&seg);
         // Also unwrap `timeout [opts] <dur>` so `timeout 5 kill $$` is still caught.
         while idx < seg.len() {
@@ -1627,6 +1629,10 @@ fn is_shell_self_kill_depth(cmd: &str, depth: u8) -> Option<&'static str> {
                     }
                     patterns.push(tok);
                     k += 1;
+                }
+                // A compound bash -c keeps the pattern in the parent shell's argv.
+                if has_f && compound {
+                    return Some("pkill -f can match its invoking shell");
                 }
                 for pat in patterns {
                     let clean = pat
@@ -2169,7 +2175,7 @@ fn bash_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String), no
     let timeout = Duration::from_secs(i["timeout"].as_u64().unwrap_or(120).clamp(1, 600));
     let background = i["background"].as_bool() == Some(true);
     if !background && is_bare_sleep_poll(cmd) {
-        return Err("blocked: don't poll with bare `sleep`! Use `job(id, wait: N)` for background jobs, wait for push notifications from background agents/subagents, or use a bounded readiness check (`timeout 15 bash -c 'until <condition>; do sleep 0.2; done'`) instead of blind sleeps.".into());
+        return Err("blocked: don't poll with bare `sleep`! Wait for background job or agent completion notifications, or use a bounded readiness check (`timeout 15 bash -c 'until <condition>; do sleep 0.2; done'`) instead of blind sleeps.".into());
     }
     // Strict tool routing lives in the instructions, not in a wall: a command
     // that reimplements a tool still runs, and the prompt says which tool to
@@ -7121,6 +7127,8 @@ pub fn beta(z: i32) -> i32 {
         assert!(is_shell_self_kill("kill -0 999999").is_none());
         assert!(is_shell_self_kill("kill -l").is_none());
         assert!(is_shell_self_kill("pkill -f my_server_worker").is_none());
+        assert!(is_shell_self_kill("pkill -f 'http.server 8765' || true").is_some());
+        assert!(is_shell_self_kill("echo done; pkill --full preview").is_some());
         assert!(is_shell_self_kill("cargo test").is_none());
 
         let c = ctx();
