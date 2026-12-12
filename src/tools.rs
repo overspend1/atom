@@ -675,7 +675,7 @@ pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
          "input_schema": obj(json!({"items": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "doing", "done"]}}, "required": ["text"]}}}), &["items"])},
         {"name": "python", "description": python_description(),
          "input_schema": obj(json!({"code": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds, default 60, max 600"}, "reset": {"type": "boolean", "description": "start a fresh interpreter first"}}), &["code"])},
-{"name": "patch", "description": "Apply a unified diff to one or more files, all or nothing; for small changes prefer edit.",
+{"name": "patch", "description": "Apply a git unified diff (--- a/file, +++ b/file, numbered @@ hunks; no Begin Patch markers) to one or more files, all or nothing; for small changes prefer edit.",
          "input_schema": obj(json!({"diff": {"type": "string", "description": "unified diff, e.g. from git diff or diff -u"}}), &["diff"])},
         {"name": "files", "description": "Move, copy or delete files and directories, or make directories, without bash.",
          "input_schema": obj(json!({"op": {"type": "string", "enum": ["move", "copy", "delete", "mkdir"]}, "path": {"type": "string"}, "to": {"type": "string", "description": "destination for move and copy"}, "recursive": {"type": "boolean", "description": "required true to delete or copy a directory"}}), &["op", "path"])}
@@ -3055,7 +3055,7 @@ fn cap(s: String, ctx: &Ctx) -> String {
 }
 
 fn read(i: &Value, ctx: &Ctx) -> Res<String> {
-    if let Some(arr) = i.get("paths").and_then(|v| v.as_array()) {
+    if let Some(arr) = i.get("paths").and_then(Value::as_array).filter(|a| !a.is_empty() || arg(i, "path").is_err()) {
         if arr.is_empty() {
             return Err("`paths` must be a non-empty array of file paths".into());
         }
@@ -3460,7 +3460,9 @@ fn write(i: &Value, ctx: &Ctx) -> Res<String> {
 
 fn parse_edit_list<'a>(i: &'a Value) -> Res<Vec<(&'a str, &'a str, bool)>> {
     let mut list: Vec<(&str, &str, bool)> = vec![];
-    if i.get("old_string").and_then(|v| v.as_str()).is_some() {
+    let batch = i["edits"].as_array().is_some_and(|a| !a.is_empty());
+    let placeholder = batch && i["old_string"] == "" && i["new_string"] == "";
+    if i["old_string"].is_string() && !placeholder {
         list.push((arg(i, "old_string")?, arg(i, "new_string")?, i["replace_all"].as_bool().unwrap_or(false)));
     }
     for e in i["edits"].as_array().into_iter().flatten() {

@@ -1217,6 +1217,7 @@ impl Api {
                             "type": "function",
                             "name": t["name"],
                             "description": t["description"],
+                            "strict": false,
                             "parameters": t["input_schema"],
                         })
                     })
@@ -2169,33 +2170,41 @@ const GOOGLE_MODEL_IDS: [&str; 6] = [
 ];
 
 /// Fallback when the ChatGPT backend's model list can't be read.
-const CHATGPT_MODEL_IDS: [&str; 4] = ["gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex-max", "gpt-5.1-codex-mini"];
+const CHATGPT_MODEL_IDS: [&str; 4] = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"];
+
+/// The backend omits models whose minimum Codex version is above
+/// `client_version`, so a pinned real version goes stale (0.99.0 came back
+/// with no usable models). atom doesn't depend on Codex client features, so
+/// it asks as the newest client.
+const CHATGPT_CLIENT_VERSION: &str = "999.0.0";
+
+/// Include models hidden from the Codex picker.
+fn chatgpt_listed(v: &Value) -> Vec<ModelInfo> {
+    v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["slug"].as_str().or(m["id"].as_str())?;
+            Some(ModelInfo { id: id.into(), ctx: m["context_window"].as_u64().or_else(|| known_ctx(id)) })
+        })
+        .collect()
+}
 
 impl Api {
     /// Models the ChatGPT plan serves, from the Codex backend's own list
     /// (`{"models": [{"slug", "context_window"}]}`), else a fixed fallback.
     fn chatgpt_models(&mut self, limit: Duration) -> Res<Vec<ModelInfo>> {
-        let url = format!("{}/models?client_version=0.99.0", self.cfg.base_url);
+        let url = format!("{}/models?client_version={CHATGPT_CLIENT_VERSION}", self.cfg.base_url);
         let mut req = self.http.get(&url).timeout(limit);
         for (k, v) in self.headers(false)? {
             req = req.set(k, &v);
         }
-        let listed: Vec<ModelInfo> = req
+        let listed = req
             .call()
             .ok()
             .and_then(|r| serde_json::from_reader::<_, Value>(r.into_reader()).ok())
-            .map(|v| {
-                v["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|m| m["visibility"].as_str().is_none_or(|s| s == "list"))
-                    .filter_map(|m| {
-                        let id = m["slug"].as_str().or(m["id"].as_str())?;
-                        Some(ModelInfo { id: id.into(), ctx: m["context_window"].as_u64().or_else(|| known_ctx(id)) })
-                    })
-                    .collect()
-            })
+            .map(|v| chatgpt_listed(&v))
             .unwrap_or_default();
         if !listed.is_empty() {
             return Ok(listed);
@@ -3178,6 +3187,20 @@ mod tests {
         assert!(api.resp_prev.is_none());
     }
     use super::*;
+
+    #[test]
+    fn chatgpt_models_include_hidden() {
+        let v = json!({"models": [
+            {"slug": "gpt-6.3-astra", "visibility": "list", "context_window": 272000},
+            {"slug": "codex-auto-review", "visibility": "hide", "context_window": 272000},
+            {"slug": "gpt-6-luna"}
+        ]});
+        let ids: Vec<_> = chatgpt_listed(&v).into_iter().map(|m| (m.id, m.ctx)).collect();
+        assert_eq!(ids[0], ("gpt-6.3-astra".to_string(), Some(272000)));
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[1].0, "codex-auto-review");
+        assert_eq!(ids[2].0, "gpt-6-luna");
+    }
 
     fn test_cfg(auth: Auth, base_url: &str, model: &str) -> Config {
         Config {

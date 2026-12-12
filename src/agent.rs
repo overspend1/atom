@@ -95,15 +95,12 @@ const SUBAGENT: &str = "\n\nYou are a subagent working on a delegated task. No o
 fn compact_prompt(scope: &str) -> String {
     format!(
         "[atom: the context limit is near, so {scope} will now be replaced by your summary.]
-Write the handoff summary that replaces it. You will continue from it with no other memory of that part, so it must lose nothing that changes what you do next: completeness comes before brevity (a few thousand tokens is fine; forgetting something costs far more than the words). Do not call tools. The user's own messages are kept verbatim separately, so don't copy them out. Write notes, not prose: one fact per line, no lead-ins or conclusions, and every path, `path:line`, symbol, command, value and error string copied character for character. Include what you learned about the code itself (how the relevant parts work, where things live, conventions, gotchas), not only what you did: that knowledge is what you'd otherwise have to rediscover. Mark what a command you actually ran verified, and anything else as expected or hypothesis. Use these sections:
-## Goal: what the user wants, with every constraint and preference that still applies.
-## Done: one line per completed step, each with its evidence (the command and what it printed, the file and how it changed). Nothing here gets redone.
-## State: what is in progress, open problems, unfixed errors that were seen, and hypotheses labelled as such.
-## Failed: approaches that failed and why, so they are not retried.
-## Next: the exact next steps.
-## Facts: the paths, line numbers, symbols, signatures, commands, values and decisions with their reasons (\"X, because Y\") that the notes above refer to.
-## Dropped: one line per thing you deliberately left out (\"full cargo test output from the first run\"), so it can be looked up in the transcript.
-If an earlier summary is present, carry every line of it that still holds into yours unshortened, and drop only what later work made false: summaries are summarized again at each compaction, so anything you shorten or leave out now is gone for good. Output only the summary."
+Write a fresh handoff targeting 1200 tokens. Merge earlier summaries by meaning. Drop duplicates and superseded details. Do not copy logs or the retained tail. No tools or preamble.
+## Resume: first give the last confirmed action and result, then the exact next unfinished action (path, symbol or command). Include pending job IDs and what to wait for. If finished, say what remains to report.
+## Goal: current request, corrections, constraints and acceptance criteria still in force.
+## State: unverified edits, blockers, failed approaches and why. Distinguish observed facts from hypotheses. Use the newest evidence, including the retained tail, to avoid stale next steps.
+## Done: group completed work by outcome with concise verification evidence.
+## Facts: preserve decisions and reasons, exact paths, symbols, commands and error strings needed to continue."
     )
 }
 
@@ -2157,7 +2154,7 @@ impl Agent {
         if role == "user" {
             if let Some(s) = self.summary.take() {
                 let note = format!(
-                    "<summary>\n{s}\n</summary>\nThe conversation was compacted; the summary above covers the earlier work. The full transcript is at {} (read or rg it for exact details).",
+                    "<summary>\n{s}\n</summary>\nThe conversation was compacted; the summary above covers the earlier work. The full transcript is at {} (use read or grep for exact details).",
                     self.transcript().display()
                 );
                 blocks.insert(0, text(note));
@@ -4330,7 +4327,7 @@ impl Agent {
         // by an explicit smaller budget): the current exchange and its tool
         // results, not a second copy of what the summary already says.
         let eff_compact_at = self.effective_compact_at();
-        let budget = (eff_compact_at / 4).min(self.context_plan().tail).max(2_000);
+        let budget = (eff_compact_at / 8).min(self.context_plan().tail).max(1_000);
         let (mut keep, mut size) = (n, 0u64);
         for i in (1..n).rev() {
             size += estimate_msg_tokens(&self.msgs[i]);
@@ -5936,20 +5933,29 @@ fn summary_message(
     read.retain(|p| !changed.contains(p));
     // Every message at least in brief; past the budget, long ones (pastes,
     // logs) go to the transcript before short ones (usually instructions).
-    // Then the first (usually the task) and the newest in full as room allows.
-    let budget = (compact_at / 10).min(6000) as usize * 4;
+    // Preserve trailing corrections in long requests, even across repeated handoffs.
+    let bounded = |s: &str, bytes: usize| {
+        if s.len() <= bytes {
+            return s.to_owned();
+        }
+        let start = s.floor_char_boundary(bytes / 2);
+        let end = s.ceil_char_boundary(s.len() - bytes / 2);
+        format!("{}\n… [middle omitted; see transcript] …\n{}", &s[..start], &s[end..])
+    };
+    let budget = (compact_at / 10).min(3000) as usize * 4;
     let mut fit: Vec<(&String, String)> = said.iter().map(|s| (s, clip(s, 200))).collect();
     let size = |f: &[(&String, String)]| f.iter().map(|x| x.1.len()).sum::<usize>();
     let mut omitted = 0;
-    while size(&fit) > budget && fit.len() > 1 {
-        let i = (1..fit.len()).find(|&i| fit[i].0.chars().count() > 200).unwrap_or(1);
+    while size(&fit) > budget && fit.len() > 2 {
+        let i = (1..fit.len() - 1).find(|&i| fit[i].0.chars().count() > 200).unwrap_or(1);
         fit.remove(i);
         omitted += 1;
     }
     if !fit.is_empty() {
-        for i in std::iter::once(0).chain((1..fit.len()).rev()) {
-            let full = clip(fit[i].0, if i == 0 { 4000 } else { 2000 });
-            if i == 0 || size(&fit) + full.len() - fit[i].1.len() <= budget {
+        let last = fit.len() - 1;
+        for i in std::iter::once(last).chain((0..1.min(last)).chain((1..last).rev())) {
+            let full = bounded(fit[i].0, if i == last || i == 0 { 4000 } else { 2000 });
+            if size(&fit) + full.len() - fit[i].1.len() <= budget {
                 fit[i].1 = full;
             }
         }
@@ -5958,8 +5964,10 @@ fn summary_message(
     if omitted > 0 {
         fit.insert(1.min(fit.len()), format!("[atom: {omitted} more messages omitted here; they are in the transcript]"));
     }
+    let cap = compact_at.clamp(4000, 16000) as usize;
+    let summary = bounded(summary, cap);
     let mut v = vec![text(format!(
-        "<summary>\n{summary}\n</summary>\nThis summary stands in for the conversation before this point{}. After it come the user's own messages from that part, verbatim and oldest first, and the files touched there.{} Nothing listed as done needs redoing. The full transcript is at {} (read or rg it for exact details).",
+        "<summary>\n{summary}\n</summary>\nThis summary stands in for the conversation before this point{}. After it come selected user messages (possibly excerpted, oldest first) and a bounded file list.{} Continue directly from the latest unfinished step without recapping or repeating completed work. Later messages and results override this handoff. The full transcript is at {} (use read or grep for exact details).",
         if tail { ", except the newest messages, which follow verbatim" } else { "" },
         if dropped { " The oldest part was too big to summarize, so only the user's messages and the transcript cover it." } else { "" },
         transcript.display()
@@ -5967,7 +5975,13 @@ fn summary_message(
     if !fit.is_empty() {
         v.push(text(format!("<user-messages>\n{}\n</user-messages>", serde_json::to_string(&fit).unwrap_or_default())));
     }
-    let list = |s: &BTreeSet<String>| s.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    let list = |s: &BTreeSet<String>| {
+        let mut used = 0;
+        s.iter().take_while(|p| {
+            used += p.len() + 2;
+            used <= cap / 8
+        }).map(String::as_str).collect::<Vec<_>>().join(", ")
+    };
     let mut files = vec![];
     if !changed.is_empty() {
         files.push(format!("changed: {}", list(&changed)));
@@ -5988,9 +6002,10 @@ fn summary_message(
         carried_todos
     };
     if !unfinished_todos.is_empty() {
-        v.push(text(format!("<todo>\n{}\n</todo>", unfinished_todos.join("\n"))));
+        v.push(text(format!("<todo>\n{}\n</todo>", bounded(&unfinished_todos.join("\n"), cap / 4))));
     }
     if let Some(vs) = ledger.format_block().or(carried_verified) {
+        let vs = bounded(&vs, cap / 4);
         v.push(text(format!("<verified-state>\n{vs}\n</verified-state>")));
     }
     v
@@ -6129,6 +6144,8 @@ pub fn detect_git_branch(cwd: &Path) -> Option<String> {
 
 /// Tool routing when the model calls the tools directly (the default).
 const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these)
+- Follow each tool's schema. Send only fields needed for this action with the declared types. Omit unused options instead of filling in empty strings, arrays, false or zero. On invalid input correct the specific argument before retrying.
+- Choose path OR paths for read. For edit use path plus either old_string and new_string OR edits containing those pairs, never both. Copy unique text exactly including indentation but not line numbers. For patch use git unified diff (--- a/path, +++ b/path, @@ -1,2 +1,2 @@), not Begin Patch markers.
 - Read files / inspect a symbol -> `read` (use `symbol: \"name\"` for a single fn/struct/class, `paths: [...]` for batch reads, `offset`/`limit` for ranges; NEVER `cat`/`head`/`tail`/`sed -n`/`nl`)
 - Search text -> `grep` (NEVER `bash` `grep`/`rg`)
 - Find/list files -> `glob` or `read(dir)` (NEVER `bash` `find`/`ls`/`tree`)
@@ -6747,6 +6764,22 @@ mod tests {
     /// A big window does not buy a big handoff: the compaction keeps the summary,
     /// the carried-over facts and a bounded verbatim tail (the newest work, which
     /// a summary loses first), leaving more than half the budget for the session.
+    #[test]
+    fn repeated_compaction_bounds_oversized_summaries() {
+        let mut head = Vec::new();
+        for i in 0..10 {
+            head.push(json!({"role":"user","content":[text(format!("latest task {i} {} correction {i}", "界".repeat(5000)))]}));
+            let summary = format!("goal {} next step", "界".repeat(50000));
+            let note = summary_message(&head, &summary, Path::new("history.log"), false, false, 64000, &[], &VerifiedLedger::default());
+            head = vec![json!({"role":"user","content":note})];
+            let live = head[0].to_string();
+            assert!(live.len() < 32000);
+            for key in ["goal", "next step", "history.log", &format!("latest task {i}"), &format!("correction {i}")] {
+                assert!(live.contains(key));
+            }
+        }
+    }
+
     #[test]
     fn a_large_window_compacts_to_a_small_handoff() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

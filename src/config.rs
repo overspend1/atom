@@ -39,7 +39,7 @@ const OPENAI_CALLBACK_PORT: u16 = 1455;
 const OPENAI_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 /// The Codex backend that serves ChatGPT-plan requests (Responses API).
 pub const CHATGPT_BASE: &str = "https://chatgpt.com/backend-api/codex";
-pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.2-codex";
+pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-6.3-astra";
 const GOOGLE_SCOPES: [&str; 5] = [
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
