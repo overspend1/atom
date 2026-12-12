@@ -3418,6 +3418,12 @@ fn check_staleness(p: &Path, st: &FileState, meta: &fs::Metadata, disk_bytes: Op
 fn write(i: &Value, ctx: &Ctx) -> Res<String> {
     let p = path(ctx, arg(i, "path")?);
     let content = arg(i, "content")?;
+    if content.trim().strip_prefix("[pruned: ")
+        .and_then(|s| s.strip_suffix(" lines; the file on disk is current]"))
+        .is_some_and(|n| n.parse::<usize>().is_ok())
+    {
+        return Err("This is a context marker, not file content. Reuse the existing file or read the needed lines before editing.".into());
+    }
     let mut existing_bytes: Option<Vec<u8>> = None;
     if let Ok(meta) = fs::metadata(&p) {
         if meta.is_dir() {
@@ -6382,6 +6388,14 @@ print(sorted(v.strip() for v in r.values()))
         let t = Instant::now();
         let (ok, out4) = go("job", json!({"id": id, "kill": true}), &c);
         assert!(ok && t.elapsed() < Duration::from_secs(5), "{out4} ({:?})", t.elapsed());
+    }
+
+    #[test]
+    fn reject_pruned_write() {
+        let c = ctx();
+        let input = json!({"path":"shot.js", "content":"[pruned: 60 lines; the file on disk is current]\n"});
+        assert!(write(&input, &c).unwrap_err().contains("context marker"));
+        assert!(!c.cwd.join("shot.js").exists());
     }
 
     #[test]
