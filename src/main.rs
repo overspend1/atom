@@ -17,6 +17,7 @@ mod repomap;
 mod team;
 mod tools;
 mod tui;
+mod update;
 
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ usage: atom [options]        interactive session
        atom race --auto BENCHMARK TASK   compare two auto-approved worktrees
        atom plugins [list|init|validate|install|show|enable|disable|update|remove] [NAME|PATH]
        atom skills [add NAME|OWNER/REPO[/PATH]|--suggested | remove NAME | search WORDS]  skills: list, install, browse
+       atom update           install the latest GitHub release over this binary
 
 options:
   -c, --continue          resume the last session in this directory
@@ -47,7 +49,7 @@ options:
       --code-mode         tool calls go through one python tool (atom.* API); only python (by default you get both)
       --no-plugins        ignore installed plugins for this session
       --no-lsp            disable built-in LSP diagnostics and symbol server
-      --slim              force the slim context diet (always prune; already the default)
+      --slim              force the slim context diet (always prune; default is cache-aware auto)
   -p, --print TEXT        run one prompt non-interactively (auto-approves tools; pipes stdin)
       --json              emit structured JSON output with -p/--print
       --yolo              auto-approve tool calls
@@ -62,6 +64,7 @@ enum Action {
     Serve(Option<String>),
     Pair(String, String),
     Skills(Vec<String>),
+    Update,
     Plugins(Vec<String>),
     Help,
     Version,
@@ -136,6 +139,12 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                 }
                 "plugins" | "mods" => return Ok(Action::Plugins(args.collect())),
                 "skills" => return Ok(Action::Skills(args.collect())),
+                "update" => {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unknown argument for update: {extra}"));
+                    }
+                    return Ok(Action::Update);
+                }
                 "serve" => {
                     let mut addr = None;
                     while let Some(a) = args.next() {
@@ -280,6 +289,7 @@ fn main() {
         Action::Pair(addr, code) => return check(cluster::pair(&addr, &code)),
         Action::Plugins(a) => return check(plugins::cli(&a)),
         Action::Skills(a) => return check(skills::cli(&a)),
+        Action::Update => return check(update::run()),
         Action::Help => return println!("{HELP}"),
         Action::Version => return println!("atom {}", env!("CARGO_PKG_VERSION")),
         Action::Run(o) => o,

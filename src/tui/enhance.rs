@@ -218,7 +218,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         ui.tx = Some(tx);
         let (url, server) = model("Fix tab handling in `src/lexer.rs`, then run `cargo test`.");
-        ui.live = Some(cfg(url));
+        ui.live = Some(cfg(url.clone()));
+        // The chosen model in `live` must win over the startup config's model.
+        let mut home = cfg("http://127.0.0.1:9/v1".into());
+        home.model = "home-model".into();
+        ui.cfg = Some(home);
         ui.set_input("fix tabs");
         ui.enhance_key();
         assert!(ui.enhancing.is_some());
@@ -229,6 +233,7 @@ mod tests {
         assert!(ui.enhancing.is_none() && ui.toast.as_ref().is_some_and(|t| t.0.contains("prompt enhanced")));
         let body = server.join().unwrap();
         assert!(body.contains("You rewrite a developer's request for atom") && body.contains("# Request to rewrite\\nfix tabs"), "{body}");
+        assert!(body.contains("\"model\":\"m\"") && !body.contains("home-model"), "{body}");
         // Ctrl+G on the untouched rewrite brings the original back.
         ui.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert_eq!(ui.input.iter().collect::<String>(), "fix tabs");

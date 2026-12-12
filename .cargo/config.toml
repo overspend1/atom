@@ -1,0 +1,4 @@
+# Link with lld through clang: much faster than GNU ld on this crate, and lld
+# is found next to clang on both a desktop distro and the CI runners.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "linker=clang", "-C", "link-arg=-fuse-ld=lld"]

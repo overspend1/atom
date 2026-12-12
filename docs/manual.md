@@ -56,7 +56,7 @@ The Graphite interface opens with a rotating Braille atom that settles after fiv
 Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/providers`, `/mcp`, `/login`, `/help`.
 
 - `/prune` instantly masks stale old tool outputs with zero API calls (lossless on disk).
-- `/slim [auto|on|off]` switches context diet mode: `on` (`slim`, default — always pruning stale/old tool outputs), `auto` (cache-aware, auto-slimming on uncached providers), or `off` (`cache`, strict append-only).
+- `/slim [auto|on|off]` switches context diet mode: `auto` (default — cache-aware, prunes the turn the provider's cache goes cold or degrades, and slim-mines uncached providers), `on` (`slim`, always pruning stale/old tool outputs), or `off` (`cache`, strict append-only).
 - `/review` runs an adversarial review of your current git diff for bugs, edge cases, and broken callers.
 - `/map [query]` shows a PageRank-ranked repository map of key files and symbol signatures.
 - `/lsp` inspects active/detected language servers and current diagnostic counts.
@@ -246,7 +246,7 @@ Every chat request re-sends the whole conversation, so the context size *is* the
 | `context_window` | the model's real window, when the provider doesn't report one (a fact, not a budget: a bigger reported window wins) |
 | `compact_cap` | optional ceiling on the derived budget (`0` = the 64–80k band) |
 | `working_set` | optional hard ceiling on the context sent per request (`0` = off; the adaptive point normally makes this unnecessary) |
-| `context_mode` | context diet mode: `slim` (default — always prune stale/old tool outputs), `auto` (cache-aware with automatic slimming on uncached providers), or `cache` (strict append-only) |
+| `context_mode` | context diet mode: `auto` (default — cache-aware, prunes the turn the provider's cache goes cold or degrades, with automatic slimming on uncached providers), `slim` (always prune stale/old tool outputs), or `cache` (strict append-only) |
 | `keepalive_min` | keep the prompt cache warm while idle (off by default: each ping resends the context) |
 | `threads`, `fallbacks`, `eager_tools` | Anthropic API features, on by default only for api.anthropic.com |
 | `wire` | OpenAI wire protocol: `auto` (default), `responses`, or `completions` |

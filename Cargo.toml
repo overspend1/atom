@@ -1,6 +1,6 @@
 [package]
 name = "atom"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "A tiny, fast terminal coding agent"
 repository = "https://github.com/riz3y0/atom"
@@ -26,6 +26,13 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# What `cargo build --profile fast` uses for a local binary: nearly the same
+# speed, a fraction of the build time.
+[profile.fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 4
 
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "windows"] }

@@ -1474,6 +1474,14 @@ impl Agent {
         self.home.clone()
     }
 
+    /// Turn on interactive mode: a UI is attached that can hand a finished
+    /// job's output back to the model as a later message, so long commands
+    /// never block the turn.
+    pub fn set_interactive(&mut self) {
+        self.interactive = true;
+        self.tctx.set_interactive(true);
+    }
+
     pub fn has_pending_model(&self) -> bool {
         self.pending_model.is_some()
     }
@@ -3561,8 +3569,8 @@ impl Agent {
         let cache_cold = self.resumed_cold
             || self.last_api_at.is_some_and(|t| t.elapsed().as_secs() >= cache_ttl_secs);
         let prunable = self.estimate_prunable_tokens(4);
-        // Eager rule: dead tool output is dead weight, so drop it as soon as it is
-        // worth dropping and never wait for a cache epoch to end.
+        // Dead tool output is dead weight, so drop it as soon as it is worth
+        // dropping; the cache-aware rule below decides whether this turn pays for it.
         let eager = if est >= 12_000 && prunable >= 1_500 {
             true
         } else if est >= 6_000 {
@@ -3574,20 +3582,27 @@ impl Agent {
         // zero cache penalty, so prune eagerly to keep every request lean.
         let uncached_now = !self.provider_cached && (self.uncached_streak >= 1 || self.auto_slim);
         let should_prune = if self.context_mode == "slim" {
-            // Slim is the default and it is not adaptive: prune on every turn,
-            // whatever the provider charges for a re-sent token.
+            // Explicit `on`: not adaptive, prune on every turn, whatever the
+            // provider charges for a re-sent token.
             eager || (cache_cold && prunable >= 3_000)
         } else if self.slim_active() && uncached_now {
             // `auto` that has flipped itself on for an uncached provider.
             eager
         } else {
-            // `auto` on a cached (or not-yet-measured) provider: epoch-batched
-            // slimming — stay strictly append-only between batches so the prompt
-            // cache stays locked at 95-99%, pruning in one clean batch ONLY when
-            // the cache already expired or a large batch of stale tokens piled up.
-            (cache_cold && prunable >= 15_000)
-                || (prunable >= 24_000 && prunable.saturating_mul(3) >= est)
-                || (est >= 75_000 && prunable >= 25_000)
+            // `auto` on a cached provider: decide every turn from the cache
+            // share the provider just reported, so a degraded prefix is
+            // reclaimed the moment it stops paying instead of waiting for a
+            // batch to pile up.
+            let warm = !cache_cold && self.provider_cached && self.stats.hit >= 90;
+            let measured = cache_cold || self.provider_cached || self.stats.hit > 0;
+            if warm {
+                // Still served from cache: any drop here is re-sent uncached on
+                // the next request, so hold the prefix steady and let the hard
+                // compact bound growth.
+                false
+            } else {
+                measured && prunable >= 2_000
+            }
         };
         if should_prune {
             let saved = self.micro_prune(4);
@@ -4485,7 +4500,7 @@ fn parse_context_mode(s: &str) -> Option<&'static str> {
 }
 
 fn normalize_context_mode(s: &str) -> &'static str {
-    parse_context_mode(s).unwrap_or("slim")
+    parse_context_mode(s).unwrap_or("auto")
 }
 
 fn is_openai_thinking(blk: &Value) -> bool {
@@ -9057,13 +9072,8 @@ mod tests {
         assert_eq!(cfg.working_set(), None);
         let mut a = agent(cfg, "auto-slim");
         a.sub = false;
-        // Default mode is now "slim", keeping full compact_at headroom (no 64k clamp!).
-        assert_eq!(a.context_mode, "slim");
-        assert!(a.slim_active());
-        assert_eq!(a.effective_compact_at(), 256_000);
-
-        // Switch to "auto" to verify automatic uncached detection & cache recovery.
-        a.context_mode = "auto".into();
+        // The default mode is cache-aware auto: full compact_at headroom (no 64k clamp!).
+        assert_eq!(a.context_mode, "auto");
         assert!(!a.slim_active());
         assert_eq!(a.effective_compact_at(), 256_000);
 
@@ -9150,10 +9160,10 @@ mod tests {
         assert!(infos.iter().any(|s| s.contains("pruned ~") && s.contains("k stale tokens (context now ~")), "{infos:?}");
         assert!(got_stats.unwrap().saved_tokens > 2_000);
 
-        // set_context_mode: None shows mode (default slim); "on" -> slim (+ immediate micro_prune); "off" -> cache; "auto" -> auto.
+        // set_context_mode: None shows mode (default auto); "on" -> slim (+ immediate micro_prune); "off" -> cache; "auto" -> auto.
         infos.clear();
         a.set_context_mode(None, &mut |e| if let Ev::Info(s) = e { infos.push(s); });
-        assert!(infos[0].contains("context mode: slim"), "{infos:?}");
+        assert!(infos[0].contains("context mode: auto"), "{infos:?}");
 
         let mut states = vec![];
         a.set_context_mode(Some("on".into()), &mut |e| if let Ev::State(st) = e { states.push(st.slim); });
@@ -9414,15 +9424,17 @@ mod tests {
     }
 
     #[test]
-    fn slim_always_prunes_while_auto_keeps_warm_cache_in_epochs() {
+    fn slim_always_prunes_while_auto_follows_the_live_cache() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg, _) = mock(|_, _| (200, String::new()));
         let mut a = agent(cfg, "epoch-slim");
         a.sub = false;
-        assert_eq!(a.context_mode, "slim");
+        assert_eq!(a.context_mode, "auto", "cache-aware pruning is the default");
+        assert_eq!(a.stats.hit, 0, "nothing measured yet");
 
-        // 1. Slim is the default and it is not adaptive: on a warm cached provider a
+        // 1. Explicit `on` (slim) is not adaptive: on a warm cached provider a
         //    small trickle of superseded rounds is still pruned on the next turn.
+        a.context_mode = "slim".into();
         a.provider_cached = true;
         a.last_api_at = Some(Instant::now());
         a.msgs.push(json!({"role": "user", "content": [text("work".into())]}));
@@ -9439,33 +9451,42 @@ mod tests {
         );
         let after_slim = a.stats.saved_tokens;
 
-        // 2. `auto` on the same warm provider stays append-only until a BIG stale
-        //    batch piles up (>= 24k prunable AND >= 1/3 of the context), then prunes once.
+        // 2. `auto` on the same warm provider stays append-only while the
+        //    provider reports a healthy cache hit share.
         a.context_mode = "auto".into();
         a.auto_slim = false;
+        a.stats.hit = 97;
         for i in 6..14 {
             a.msgs.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("e{i}"), "name": "read", "input": {"path": format!("e{i}.rs")}}]}));
             a.msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("e{i}"), "content": "x".repeat(16_000)}]}));
         }
         a.maybe_micro_prune(&mut |_| {});
-        assert!(
-            a.stats.saved_tokens >= after_slim + 24_000,
-            "epoch batch must prune in one shot: {after_slim} -> {}",
-            a.stats.saved_tokens
-        );
+        assert_eq!(a.stats.saved_tokens, after_slim, "a warm cache must not be disturbed");
 
-        // 3. Immediately after the epoch prune, the next tool round adds only 1 stale
-        //    round (~4k < 24k) -> auto stays append-only so the cache locks back in.
-        let after_epoch = a.stats.saved_tokens;
+        // 3. The very next reply reports a degraded cache (hit 60%): auto prunes
+        //    on that turn, real time, instead of waiting for a batch to pile up.
+        a.stats.hit = 60;
         a.msgs.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "e14", "name": "read", "input": {"path": "e14.rs"}}]}));
         a.msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e14", "content": "x".repeat(16_000)}]}));
         a.maybe_micro_prune(&mut |_| {});
-        assert_eq!(a.stats.saved_tokens, after_epoch, "auto must stay strictly append-only between epochs");
+        assert!(
+            a.stats.saved_tokens > after_slim,
+            "auto must reclaim stale output as soon as the cache degrades: {after_slim} -> {}",
+            a.stats.saved_tokens
+        );
+        let after_degraded = a.stats.saved_tokens;
 
-        // 4. Back to slim: that stale round goes on the very next turn, no epoch wait.
+        // 4. Back to a warm cache: the next round's fresh output is kept.
+        a.stats.hit = 96;
+        a.msgs.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "e15", "name": "read", "input": {"path": "e15.rs"}}]}));
+        a.msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e15", "content": "x".repeat(4_000)}]}));
+        a.maybe_micro_prune(&mut |_| {});
+        assert_eq!(a.stats.saved_tokens, after_degraded, "a warm cache stays untouched");
+
+        // 5. Back to slim: the stale round goes on the very next turn.
         a.context_mode = "slim".into();
         a.maybe_micro_prune(&mut |_| {});
-        assert!(a.stats.saved_tokens > after_epoch, "slim must never wait for a cache epoch");
+        assert!(a.stats.saved_tokens > after_degraded, "slim must never wait for a cache signal");
     }
 
     #[test]

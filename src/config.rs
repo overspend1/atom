@@ -179,13 +179,13 @@ impl Config {
         self.raw["context_window"].as_u64().filter(|w| *w > 0)
     }
 
-    /// Context pruning strategy from `config.json` (`"slim"` default, `"auto"`, `"cache"`).
+    /// Context pruning strategy from `config.json` (`"auto"` default, `"slim"`, `"cache"`).
     #[allow(dead_code)]
     pub fn context_mode(&self) -> &str {
         match self.raw["context_mode"].as_str() {
-            Some("auto") => "auto",
             Some("cache") => "cache",
-            _ => "slim",
+            Some("slim") => "slim",
+            _ => "auto",
         }
     }
 
@@ -2074,10 +2074,7 @@ mod tests {
     #[test]
     fn config_context_mode_defaults_and_overrides() {
         let def = parse(&json!({"auth": "openai"})).unwrap();
-        assert_eq!(def.context_mode(), "slim");
-
-        let auto = parse(&json!({"auth": "openai", "context_mode": "auto"})).unwrap();
-        assert_eq!(auto.context_mode(), "auto");
+        assert_eq!(def.context_mode(), "auto");
 
         let slim = parse(&json!({"auth": "openai", "context_mode": "slim"})).unwrap();
         assert_eq!(slim.context_mode(), "slim");
@@ -2087,7 +2084,7 @@ mod tests {
 
         for invalid in [json!(""), json!("bogus"), json!(true), json!(42), Value::Null] {
             let cfg = parse(&json!({"auth": "openai", "context_mode": invalid})).unwrap();
-            assert_eq!(cfg.context_mode(), "slim");
+            assert_eq!(cfg.context_mode(), "auto");
         }
     }
 

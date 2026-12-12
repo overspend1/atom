@@ -152,6 +152,9 @@ pub struct Ctx {
     sandbox: Arc<AtomicBool>,
     /// Whether LSP integration (diagnostics & symbol queries) is active.
     lsp: Arc<AtomicBool>,
+    /// Whether a UI is attached that can deliver a finished job's output as a
+    /// later message. Interactive runs hand long commands back at once.
+    interactive: Arc<AtomicBool>,
 }
 
 impl Ctx {
@@ -173,6 +176,7 @@ impl Ctx {
             checkpoints: Arc::default(),
             sandbox: Arc::new(AtomicBool::new(false)),
             lsp: Arc::new(AtomicBool::new(true)),
+            interactive: Arc::default(),
         }
     }
 
@@ -189,6 +193,14 @@ impl Ctx {
     #[allow(dead_code)]
     pub fn set_lsp(&self, enabled: bool) {
         self.lsp.store(enabled, Relaxed);
+    }
+
+    pub fn set_interactive(&self, on: bool) {
+        self.interactive.store(on, Relaxed);
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.interactive.load(Relaxed)
     }
 
     /// Same workspace, separate read memory: for a subagent's own context.
@@ -211,6 +223,7 @@ impl Ctx {
             memo: Arc::default(),
             todo: Arc::default(),
             py: Arc::default(),
+            interactive: Arc::default(),
             // A subagent never gets to approve its own gated calls.
             approve: None,
             observe: None,
@@ -649,10 +662,10 @@ fn python_description() -> String {
 pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
     let obj = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req});
     let mut d = json!([
-        {"name": "bash", "description": "Run a command in bash (the place for builds, tests, linters, git, package managers and running executables). STRICT RULE — use the dedicated tool first, every time: reading files -> `read`, searching text -> `grep`, listing files -> `glob`, changing files -> `edit`/`write`/`patch`, moving or deleting -> `files`, code intelligence -> `symbol`, data work -> `python`. Those are faster, cheaper, checkpointed and leave LSP diagnostics; bash output is noisier and skips all of that. Work that needs root goes through the `elevate` tool, not `sudo` here. Use background: true for servers, then job(id: N, kill: true) to stop. No pkill -f cleanup (can match this shell). Jobs notify on completion; use bounded readiness checks, not bare sleeps.",
-         "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds (default 120, max 600)"}, "background": {"type": "boolean", "description": "run detached (servers, watchers, long builds); returns a job id"}}), &["command"])},
+        {"name": "bash", "description": "Run a command in bash (the place for builds, tests, linters, git, package managers and running executables). STRICT RULE — use the dedicated tool first, every time: reading files -> `read`, searching text -> `grep`, listing files -> `glob`, changing files -> `edit`/`write`/`patch`, moving or deleting -> `files`, code intelligence -> `symbol`, data work -> `python`. Those are faster, cheaper, checkpointed and leave LSP diagnostics; bash output is noisier and skips all of that. Work that needs root goes through the `elevate` tool, not `sudo` here. Use background: true for servers, then job(id: N, kill: true) to stop. No pkill -f cleanup (can match this shell). Jobs notify on completion; use bounded readiness checks, not bare sleeps. Commands that outlive a couple of seconds hand back a job id and report their output when they exit, so never pass a big `timeout` to wait for one.",
+         "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "max seconds to block in non-interactive runs; interactive runs hand long commands back as a job instead"}, "background": {"type": "boolean", "description": "run detached (servers, watchers, long builds); returns a job id"}}), &["command"])},
         {"name": "elevate", "description": "Run a shell command as root. The first call asks the user for their password once in a desktop dialog (pkexec) and installs a session-scoped sudo rule; every later call runs with no prompt, and the rule is removed when atom exits. Use it for system work (package managers, /etc, services, system files) instead of `sudo` inside bash. The command runs in the project directory with root's HOME.",
-         "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds (default 120, max 600)"}, "background": {"type": "boolean", "description": "run detached; returns a job id"}}), &["command"])},
+         "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "max seconds to block in non-interactive runs; interactive runs hand long commands back as a job instead"}, "background": {"type": "boolean", "description": "run detached; returns a job id"}}), &["command"])},
         {"name": "job", "description": "Background jobs: no id lists them; with id returns the output produced since your last check plus the status, immediately — it never waits for the job to finish. kill=true stops it. A running job wakes you on its own when it finishes, so check once (or do other work) and let it report; never poll it in a loop.",
          "input_schema": obj(json!({"id": {"type": "integer"}, "kill": {"type": "boolean"}}), &[])},
         {"name": "read", "description": "Read a text file with line numbers, or inspect an image (PNG/JPEG/GIF/WebP) or PDF. Use `symbol` to read ONLY the exact fn/struct/class/method body of a named symbol (saves 80-95% tokens), `paths` to batch-read up to 10 files in a single call, or `offset` (1-based) and `limit` for line ranges. A long file read without a range ends with an outline of its definitions: read those ranges. A directory lists its entries. Re-reading an unchanged file range returns a short notice.",
@@ -2172,7 +2185,15 @@ fn bash_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String), no
     if is_shell_self_kill(cmd).is_some() {
         return Err("blocked: refusing to kill your own shell, parent process, or atom. To stop a background job you started, use job(id: N, kill: true).".into());
     }
-    let timeout = Duration::from_secs(i["timeout"].as_u64().unwrap_or(120).clamp(1, 600));
+    // No artificial wait: a command gets a couple of seconds to finish inline,
+    // then hands control back as a tracked job whose stdout, stderr and exit
+    // status arrive in a follow-up message. Non-interactive runs (-p, subagents)
+    // have nobody to deliver that message, so they keep waiting up to `timeout`.
+    let wait = if ctx.is_interactive() {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(i["timeout"].as_u64().unwrap_or(120).clamp(1, 600))
+    };
     let background = i["background"].as_bool() == Some(true);
     if !background && is_bare_sleep_poll(cmd) {
         return Err("blocked: don't poll with bare `sleep`! Wait for background job or agent completion notifications, or use a bounded readiness check (`timeout 15 bash -c 'until <condition>; do sleep 0.2; done'`) instead of blind sleeps.".into());
@@ -2210,11 +2231,11 @@ fn bash_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String), no
             note = "[interrupted by the user; don't rerun it unless they ask]".into();
             break None;
         }
-        // ctrl+b, or a timeout: keep the work instead of killing it.
+        // ctrl+b, or the grace running out: keep the work instead of killing it.
         let why = if ctx.detach.load(Relaxed) != generation {
             Some("moved to the background by the user".to_string())
         } else {
-            (t0.elapsed() > timeout).then(|| format!("still running after {}s, moved to the background", timeout.as_secs()))
+            (t0.elapsed() > wait).then(|| format!("still running after {}s", wait.as_secs()))
         };
         if let Some(why) = why {
             return Ok(to_background(cmd, sh, &why, ctx.session_id));
@@ -2802,7 +2823,6 @@ struct BgJob {
     cmd: String,
     child: std::process::Child,
     log: PathBuf,
-    len: Arc<AtomicU64>,
     /// Log bytes already returned to the model.
     seen: u64,
     /// The model has been told this job ended.
@@ -2817,10 +2837,10 @@ fn to_background(cmd: &str, sh: Shell, why: &str, session_id: u64) -> String {
     let size = sh.len.load(Relaxed);
     let id = NEXT_JOB_ID.fetch_add(1, Relaxed);
     let mut js = jobs().lock().unwrap();
-    js.push(BgJob { id, session_id, cmd: cmd.to_string(), child: sh.child, log: sh.log.clone(), len: sh.len, seen: 0, reported: false });
+    js.push(BgJob { id, session_id, cmd: cmd.to_string(), child: sh.child, log: sh.log.clone(), seen: 0, reported: false });
     let so_far = if size == 0 { "no output yet".to_string() } else { format!("{} KB of output so far", size.div_ceil(1024)) };
     format!(
-        "[{why} as job {id}: {so_far}, streaming to {} (not shown here). Use job with id {id} for new output and status, or read/rg the log when you need it.]",
+        "[{why} as job {id}: {so_far}, streaming to {} (not shown here). Its stdout, stderr and exit status arrive as a message when it exits; use job with id {id} to check on it meanwhile, or read the log.]",
         sh.log.display()
     )
 }
@@ -2868,13 +2888,12 @@ pub fn finished_jobs() -> Vec<String> {
     for j in js.iter_mut() {
         if !j.reported && !matches!(j.child.try_wait(), Ok(None)) {
             j.reported = true;
-            // The end of the output usually says how it went: include it.
-            let end = j.len.load(Relaxed);
-            let tail = clean(&excerpt(&j.log, end.saturating_sub(1500)).0);
-            let tail: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
-            let tail = tail[tail.len().saturating_sub(15)..].join("\n");
+            // The command's output and exit status are what the model asked
+            // for: hand all of it back, capped, when it is large.
+            let (raw, partial) = excerpt(&j.log, 0);
+            let body = cap_at(clean(&raw), &j.log, partial);
             let st = job_status(j);
-            notes.push(format!("[background job {} {st}: {} · full log {}]\n{tail}", j.id, j.cmd, j.log.display()).trim_end().to_string());
+            notes.push(format!("[background job {} {st}: {}]\n{body}", j.id, j.cmd).trim_end().to_string());
         }
     }
     notes
@@ -5983,6 +6002,25 @@ mod tests {
         assert!(go("job", json!({"id": id}), &c).1.ends_with("(no new output)"));
         let (_, out) = go("bash", json!({"command": "sleep 30", "background": true}), &c);
         assert!(go("job", json!({"id": job_id(&out), "kill": true}), &c).1.contains("killed"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_long_command_hands_back_control_and_reports_when_it_exits() {
+        let c = ctx();
+        c.set_interactive(true);
+        let t0 = Instant::now();
+        // A busy wait, not `sleep`: bare sleeps are blocked as polling.
+        let (ok, out) = go("bash", json!({"command": "s=$SECONDS; while (( SECONDS - s < 3 )); do :; done; echo late-result; exit 7"}), &c);
+        // The command is still running while the model already has control back.
+        assert!(ok && t0.elapsed() < Duration::from_secs(3), "{out}");
+        assert!(out.contains("still running after 2s") && out.contains("arrive as a message"), "{out}");
+        let note = (0..100).find_map(|_| {
+            thread::sleep(Duration::from_millis(100));
+            finished_jobs().into_iter().find(|n| n.contains("late-result") && n.contains("SECONDS - s"))
+        });
+        let note = note.expect("the job's output never arrived as a follow-up message");
+        assert!(note.contains("exited 7") && note.contains("late-result"), "{note}");
     }
 
     #[test]

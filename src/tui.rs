@@ -497,8 +497,8 @@ const EFFORTS: [(&str, &str); 6] = [
 ];
 
 const SLIM_MODES: [(&str, &str); 3] = [
-    ("auto", "cache-aware: prune only when the provider isn't caching"),
-    ("on", "always prune stale tool output (default)"),
+    ("auto", "cache-aware: prune the turn the cache goes cold or degrades (default)"),
+    ("on", "always prune stale tool output"),
     ("off", "append-only (preserve prompt cache prefix)"),
 ];
 
@@ -536,7 +536,7 @@ const COMMANDS: [(&str, &str, bool); 45] = [
     ("clear", "start a new session", false),
     ("compact", "summarize the conversation to free context", false),
     ("prune", "instantly drop stale old tool outputs (0 API cost)", false),
-    ("slim", "context diet mode: on (always prune, default), auto (cache-aware), off (append-only)", true),
+    ("slim", "context diet mode: auto (cache-aware, default), on (always prune), off (append-only)", true),
     ("model", "show or set the model", true),
     ("effort", "low, medium, high, xhigh, max, or default", true),
     ("fast", "toggle fast output mode (supported models, premium price)", false),
@@ -581,7 +581,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     let auto = Arc::new(AtomicBool::new(yolo));
     let cancel = Arc::new(AtomicBool::new(false));
     let mut agent = Agent::new(cfg, resume, auto.clone(), cancel.clone())?;
-    agent.interactive = true;
+    agent.set_interactive();
     let opts = Opts {
         model: agent.shown_model(),
         effort: agent.api.cfg.effort.clone(),
@@ -591,6 +591,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
         slim: agent.slim_active(),
     };
     let net_cfg = agent.home_config();
+    let live_cfg = agent.api.cfg.clone();
     let pending_model = agent.has_pending_model();
     let (history, stats, detach, sid, steer, branch, todos, checkpoints, verified) = (
         agent.history(),
@@ -618,6 +619,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
 
     let mut ui = Ui::new(ctx, auto, cancel, paused, pause_ack, opts, stats);
     (ui.cfg, ui.tx, ui.detach, ui.steer) = (Some(net_cfg), Some(tx), detach, steer);
+    ui.live = Some(live_cfg);
     ui.pending_model = pending_model;
     ui.git_branch = branch;
     ui.todos = todos;
