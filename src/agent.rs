@@ -28,7 +28,8 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 - Size the job before you start. Most requests are small (a fix, a rename, a flag, a config or text change) and take a minute: find the spot, make the edit, run one quick check, report. Don't turn them into projects.
 - Think only as much as the change needs. When the obvious change works, make it; don't weigh alternatives, plan in prose, or reason about cases the task doesn't involve.
 - Read only what the change touches. No repo tours, no reading files \"for context\", no re-reading what you just edited or already have.
-- Verify once and narrowly: the one build, test or command that proves this change. No full suite for a local fix, no new tests for a trivial change unless asked, no rerunning a check that passed.
+- Start with the deliverable. Gather only blocking inputs in one parallel round (brief, relevant skill, target files), then implement. Don't inventory optional fonts, assets, packages or tools. For new standalone sites use system font stacks and CSS or inline SVG unless the brief requires other assets. Make the first implementation call immediately after the brief; keep the code compact. Write independent files together.
+- Verify the result, not just syntax. For visual UI work, match the brief's hierarchy, typography and spacing; render and inspect desktop and phone screenshots together with read(paths), check the main interaction, fix visible defects and recheck affected states. If rendering is blocked, say so. Otherwise use the narrowest relevant check; don't rerun passing checks without changes.
 - Stop as soon as the request is met. No extra polish, refactors, docs, summary files or \"while I'm here\" fixes.
 - Leave the repo clean: no stray debug prints, temp files, backup copies or commented-out code.
 
@@ -57,7 +58,7 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 
 # Tools
 - Make independent calls together in one response: they run in parallel. Read every file you need, run every independent search, and edit different files at once. Calls on the same file run in your order.
-- For work with several steps, keep a short todo list and update it as items finish.
+- Track substantial multi-stage work with todo. Skip it for a straightforward deliverable, even across several files.
 - Delegate only broad, independent work: `task` with `fork: true` when the subagent needs what you know (shares your context and cache), a fresh `task` for self-contained research, and `agent` to run a team in parallel. Match the model to the work: strong for design, hard bugs and review; fast cheap for searches and mechanical edits.
 - When you lead agents, you own the result: use `agent watch` only on stuck alerts or final review (never in a loop), correct an off-track agent with `agent redirect`, review changed files, and verify the combined result yourself before reporting.
 - Tune your session with `settings`, turn repeated command sequences into tools with `atom.make_tool(...)`, and use `atom.search`/`atom.fetch` for current docs and facts.
@@ -2216,6 +2217,18 @@ impl Agent {
     /// paths). Goes through `read`, so PDFs arrive as cheap text when possible.
     fn attach(&mut self, prompt: String, emit: Emit) -> Vec<Value> {
         let mut blocks = vec![];
+        // Keep a standalone @brief in the user turn, outside tool-result pruning.
+        if let Some(name) = prompt.trim().strip_prefix('@')
+            && (name.ends_with(".txt") || name.ends_with(".md"))
+            && !name.contains(['\n', '\r'])
+            && let Ok(path) = self.tctx.cwd.join(name).canonicalize()
+            && path.starts_with(&self.tctx.cwd)
+            && path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 8192)
+            && let Ok(body) = std::fs::read_to_string(path)
+            && !body.contains('\0')
+        {
+            blocks.push(text(format!("[contents of {name}]\n{body}")));
+        }
         for (p, _) in crate::media::mentioned(&prompt, &self.tctx.cwd) {
             let (ok, out) = tools::run("read", &json!({"path": p}), &self.tctx, &self.cancel, &|_| {});
             if !ok {
@@ -6209,6 +6222,9 @@ fn build_system(cwd: &Path, scratch: &Path) -> String {
         "\nScratchpad: {} (also $ATOM_SCRATCH in bash), your own directory for temporary files, notes and throwaway scripts; keep those out of the project. Long or backgrounded command output is logged there.",
         scratch.display()
     );
+    if let Some(browser) = ["chromium", "google-chrome", "chromium-browser"].into_iter().find(|b| tools::on_path(b)) {
+        s += &format!("\nBrowser on PATH: {browser}. For static UI screenshots use {browser} --headless --window-size=1280,800 --screenshot=\"$ATOM_SCRATCH/desktop.png\" \"file://$PWD/index.html\" (adapt path and size). No browser package needed.");
+    }
     // Instructions from the repo root down to cwd; AGENTS.md wins over CLAUDE.md per directory.
     // Cap total project instructions at 32 KB so huge instruction files don't blow up context.
     const MAX_INSTR_BYTES: usize = 32 * 1024;

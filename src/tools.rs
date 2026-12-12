@@ -2427,7 +2427,7 @@ pub fn drop_root() {
     }
 }
 
-fn on_path(prog: &str) -> bool {
+pub(crate) fn on_path(prog: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|v| std::env::split_paths(&v).any(|d| d.join(prog).is_file()))
 }
 
@@ -3064,6 +3064,7 @@ fn read(i: &Value, ctx: &Ctx) -> Res<String> {
         let total_budget = (cap_limit() * 2).max(4000);
         let mut remaining = total_budget;
         let mut parts: Vec<String> = Vec::with_capacity(slice.len());
+        let mut images = String::new();
         let mut ok_count = 0usize;
         for (idx, entry) in slice.iter().enumerate() {
             let Some(raw_p) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -3073,6 +3074,10 @@ fn read(i: &Value, ctx: &Ctx) -> Res<String> {
             let rem_files = slice.len() - idx;
             let budget = (remaining / rem_files).max(600);
             match read_single(raw_p, i, ctx, Some(budget), true) {
+                Ok(body) if body.starts_with(crate::media::MARK) => {
+                    ok_count += 1;
+                    let _ = writeln!(images, "{body}");
+                }
                 Ok(body) => {
                     ok_count += 1;
                     remaining = remaining.saturating_sub(body.len());
@@ -3083,7 +3088,7 @@ fn read(i: &Value, ctx: &Ctx) -> Res<String> {
                 }
             }
         }
-        let mut out = parts.join("\n\n");
+        let mut out = images + &parts.join("\n\n");
         if arr.len() > MAX_BATCH {
             let _ = write!(
                 out,
@@ -3244,7 +3249,7 @@ fn read_single(raw_p: &str, i: &Value, ctx: &Ctx, byte_budget: Option<usize>, ba
         }
     }
     match crate::media::sniff(&head[..head_len.min(16)]) {
-        Some(kind) if batch_mode => {
+        Some(kind @ "application/pdf") if batch_mode => {
             return Ok(format!("(media file {kind}; call read on {} directly to inspect)", p.display()));
         }
         // Text is far cheaper than a PDF document block; fall back to the
@@ -6957,6 +6962,20 @@ print(sorted(v.strip() for v in r.values()))
         // Clean up test memory files.
         let _ = fs::remove_file(memory_file(&c.cwd));
         let _ = fs::remove_file(memory_file(&repo_root));
+    }
+
+    #[test]
+    fn batch_read_screenshots() {
+        let c = ctx();
+        for name in ["desktop.png", "phone.png"] {
+            std::fs::write(c.cwd.join(name), b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+        let (ok, out) = go("read", json!({"paths": ["desktop.png", "phone.png", "missing.txt"]}), &c);
+        assert!(ok, "{out}");
+        let parts = crate::media::tool_content(out);
+        assert!(parts[0]["text"].as_str().unwrap().contains("missing.txt"));
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(parts[2]["type"], "image");
     }
 
     #[test]

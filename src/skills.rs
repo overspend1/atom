@@ -105,7 +105,7 @@ pub fn prompt_section(cwd: &Path) -> String {
         return String::new();
     }
     let mut s = String::from(
-        "\n\n# Skills\nSkills hold instructions for specific kinds of work. When the task clearly matches one, load it with the `skill` tool before starting and follow it. Don't load skills the task doesn't need.",
+        "\n\n# Skills\nSkills hold instructions for specific kinds of work. Use `skill` when requested or when specialized instructions are needed. For a self-contained brief, follow it directly; don't load a skill just because its topic overlaps.",
     );
     for k in list.iter().take(40) {
         let d: String = k.desc.chars().take(200).collect();
