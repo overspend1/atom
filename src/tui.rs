@@ -802,8 +802,7 @@ enum Kind {
         tail: String,
         done: Option<(bool, String)>,
     },
-    /// One row for the calls of a model response with two or more calls.
-    Group { round: u64, start: Instant, stats: GroupStats },
+    Group { label: String, start: Instant, stats: GroupStats },
     Note(String),
     Error(String),
 }
@@ -863,6 +862,26 @@ struct GroupStats {
     busy: Duration,
     /// When the last call settled.
     end: Option<Instant>,
+}
+
+fn task_label(it: &Item) -> Option<&str> {
+    let Kind::Tool { name, input, .. } = &it.kind else { return None };
+    Some(match name.as_str() {
+        "read" | "grep" | "glob" | "symbol" => "Explore code",
+        "edit" | "write" | "patch" | "files" => "Update files",
+        "search" | "fetch" => "Research online",
+        "bash" | "elevate" => {
+            let cmd = input["command"].as_str().unwrap_or_default().trim_start();
+            if ["cargo test", "cargo check", "cargo clippy", "npm test", "pytest", "go test"].iter().any(|p| cmd.starts_with(p)) {
+                "Run checks"
+            } else if cmd.starts_with("git ") {
+                "Git operations"
+            } else {
+                "Run commands"
+            }
+        }
+        other => other,
+    })
 }
 
 fn group_stats<'a>(calls: impl Iterator<Item = &'a Kind>) -> GroupStats {
@@ -1450,7 +1469,7 @@ impl Ui {
                 }));
             }
         }
-        self.regroup(round);
+        self.regroup(at.unwrap_or(self.items.len() - 1));
     }
 
     /// Show a saved conversation: text, and calls grouped as they were made.
@@ -1478,51 +1497,44 @@ impl Ui {
                         tail: String::new(),
                         done: Some(r),
                     }));
-                    self.regroup(round);
+                    self.regroup(self.items.len() - 1);
                 }
             }
         }
     }
 
-    /// Keep the group row of `round` (two or more calls) in step with its calls.
-    fn regroup(&mut self, round: u64) {
-        let (mut members, mut head) = (vec![], None);
-        for (i, it) in self.items.iter().enumerate().rev() {
-            match &it.kind {
-                Kind::Tool { round: r, .. } if *r == round => members.push(i),
-                Kind::Group { round: r, .. } if *r == round => {
-                    head = Some(i);
-                    break;
-                }
-                Kind::Tool { round: r, .. } | Kind::Group { round: r, .. } if *r < round => break,
-                Kind::User(_) => break,
-                _ => {}
-            }
-        }
-        if members.len() < 2 {
+    // A task can span rounds, but not another activity or message.
+    fn regroup(&mut self, at: usize) {
+        let Some(label) = task_label(&self.items[at]) else { return };
+        let same = |it: &&Item| task_label(it) == Some(label);
+        let first = at - self.items[..at].iter().rev().take_while(same).count();
+        let end = at + self.items[at..].iter().take_while(same).count();
+        if end - first < 2 {
             return;
         }
-        members.reverse();
-        let head = head.unwrap_or_else(|| {
-            let first = members[0];
+        let mut members = first..end;
+        let head = if first > 0 && matches!(self.items[first - 1].kind, Kind::Group { .. }) {
+            first - 1
+        } else {
             let start = match &self.items[first].kind {
                 Kind::Tool { queued, .. } => *queued,
                 _ => Instant::now(),
             };
-            self.items.insert(first, Item::new(Kind::Group { round, start, stats: GroupStats::default() }));
-            members.iter_mut().for_each(|m| *m += 1);
+            let label = sanitize_raw(label).into_owned();
+            self.items.insert(first, Item::new(Kind::Group { label, start, stats: GroupStats::default() }));
+            members = first + 1..end + 1;
             first
-        });
-        for &m in &members {
+        };
+        for m in members.clone() {
             if let Kind::Tool { grouped: g @ false, .. } = &mut self.items[m].kind {
                 *g = true;
                 self.items[m].invalidate();
             }
         }
-        let mut stats = group_stats(members.iter().map(|&m| &self.items[m].kind));
+        let mut stats = group_stats(self.items[members].iter().map(|it| &it.kind));
         if let Kind::Group { stats: old, .. } = &mut self.items[head].kind {
             if stats.done + stats.stopped == stats.calls {
-                stats.end = old.end.or(Some(Instant::now()));
+                stats.end = old.end.filter(|_| old.calls == stats.calls).or_else(|| Some(Instant::now()));
             }
             if *old != stats {
                 *old = stats;
@@ -1845,19 +1857,16 @@ impl Ui {
                 self.notify_plugins("tool_end");
                 let motion_off = self.reduced_motion;
                 self.stopping.retain(|s| *s != id);
-                let mut round = None;
-                if let Some(it) = self.tool(&id) {
-                    if let Kind::Tool { start, dur, done, wait, round: r, .. } = &mut it.kind {
+                if let Some(at) = self.items.iter().rposition(|it| matches!(&it.kind, Kind::Tool { id: i, .. } if i == &id)) {
+                    let it = &mut self.items[at];
+                    if let Kind::Tool { start, dur, done, wait, .. } = &mut it.kind {
                         *dur = Some(start.elapsed());
                         *done = Some((ok, out));
                         *wait = None;
-                        round = Some(*r);
                     }
                     it.done_at = (!motion_off).then(Instant::now);
                     it.invalidate();
-                }
-                if let Some(r) = round {
-                    self.regroup(r);
+                    self.regroup(at);
                 }
                 self.status = "thinking".into();
             }
@@ -1950,18 +1959,17 @@ impl Ui {
                 self.close_think();
                 // Calls still waiting when the turn ends never ran.
                 let st = if self.interrupted { CallState::Cancelled } else { CallState::Skipped };
-                let mut rounds = vec![];
-                for it in &mut self.items {
-                    if let Kind::Tool { wait: wait @ Some(_), done: done @ None, round, .. } = &mut it.kind {
+                let mut changed = vec![];
+                for (at, it) in self.items.iter_mut().enumerate() {
+                    if let Kind::Tool { wait: wait @ Some(_), done: done @ None, .. } = &mut it.kind {
                         *done = Some((false, state_text(&st).into()));
                         *wait = Some(st.clone());
-                        rounds.push(*round);
+                        changed.push(at);
                         it.invalidate();
                     }
                 }
-                rounds.dedup();
-                for r in rounds {
-                    self.regroup(r);
+                for at in changed.into_iter().rev() {
+                    self.regroup(at);
                 }
                 self.running = false;
                 self.transient_status = None;
@@ -4252,8 +4260,21 @@ impl Ui {
         (self.view_map.start, self.view_map.rows) = (start, rows);
         let mut out = Vec::with_capacity(rows);
         let mut at = 0;
+        let mut heading = None;
         for it in &self.items {
             let n = it.lines.len();
+            match &it.kind {
+                Kind::Group { .. } => heading = it.lines.last(),
+                Kind::Tool { grouped: true, .. } => {}
+                _ => heading = None,
+            }
+            // Keep the task visible when its calls fill the live viewport.
+            if at + n > start && at <= start && self.scroll == 0 && rows > 1
+                && matches!(it.kind, Kind::Tool { grouped: true, .. })
+                && let Some(title) = heading
+            {
+                out.push(title.clone());
+            }
             if at + n > start {
                 for (j, l) in it.lines.iter().enumerate() {
                     if (start..end).contains(&(at + j)) {
@@ -4265,6 +4286,9 @@ impl Ui {
             if at >= end {
                 break;
             }
+        }
+        if out.len() > rows {
+            out.remove(1); // Keep the newest call below the pinned heading.
         }
         out.resize(rows, String::new());
         out
@@ -4556,7 +4580,13 @@ fn render_item(it: &mut Item, w: usize, expand: bool, expand_tools: bool) {
                     }
                 }
             }
-            it.lines = v;
+            if expand_tools && matches!(it.kind, Kind::Tool { grouped: true, .. }) {
+        for (i, line) in v.iter_mut().skip(1).enumerate() {
+            let indent = if i == 0 { "  ↳ " } else { "    " };
+            *line = trunc_styled(&format!("{indent}{line}"), w);
+        }
+    }
+    it.lines = v;
         }
         _ => {
             it.lines = render(&it.kind, w, it.shown, it.done_at, expand, expand_tools);
@@ -4675,15 +4705,29 @@ fn render(
                 }
             }
         }
-        // Folded into the group row.
-        Kind::Tool { grouped: true, .. } if !expand_tools => {}
+        Kind::Tool { grouped: true, name, input, wait, done, .. } if !expand_tools => {
+            let state = match (wait, done) {
+                (Some(st), _) => state_text(st),
+                (_, Some((true, _))) => "✓",
+                (_, Some((false, _))) => "✗",
+                _ => "running",
+            };
+            let arg = sanitize_raw(&tool_arg(name, input)).into_owned();
+            let mut line = format!("  {PLUM_MUTED}↳ {state} {}({arg})", tool_title(name));
+            if let Some((false, output)) = done && let Some(reason) = output.lines().next() {
+                line.push_str(": ");
+                line.push_str(&sanitize_raw(reason));
+            }
+            v.push(trunc_styled(&format!("{line}{RST}"), w));
+        }
         Kind::Tool { name, input, wait: Some(st), .. } => {
             v.push(String::new());
             v.push(wait_line(name, input, st, w));
         }
-        Kind::Group { start, stats, .. } => {
+        Kind::Group { label, start, stats } => {
             v.push(String::new());
-            v.push(group_line(*start, stats, w, expand_tools));
+            let summary = group_line(*start, stats, w, expand_tools);
+            v.push(trunc_styled(&format!("{BOLD}{LAVENDER}{label}{RST} · {summary}"), w));
         }
         Kind::Tool { name, input, start, dur, tail, done, .. } => {
             v.push(String::new());
@@ -8504,7 +8548,26 @@ edited src/tui.rs
     /// Eight calls finish out of order while the user types: one group row,
     /// calls kept in the model's order, the failure easy to find.
     #[test]
-    fn tool_group_collapses_into_one_row_in_call_order() {
+    fn task_labels_span_rounds_and_split_on_activity() {
+        let (mut ui, _rx) = test_ui();
+        for (id, name, round) in [("a", "read", 1), ("b", "grep", 2), ("c", "edit", 2), ("d", "write", 2)] {
+            ui.on_ev(Ev::Tool {
+                round, id: id.into(), name: name.into(), input: json!({"path":"src/api.rs", "pattern":"http"}),
+            });
+        }
+        for w in [40, 100] {
+            let (rows, _) = ui.frame(w, 24);
+            let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
+            assert_eq!(text.matches("Explore code").count(), 1, "{text}");
+            assert_eq!(text.matches("Update files").count(), 1, "{text}");
+            let (explore, update) = text.split_once("Update files").unwrap();
+            assert_eq!(explore.matches("↳").count(), 2, "{text}");
+            assert_eq!(update.matches("↳").count(), 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn tool_group_shows_one_heading_in_call_order() {
         let (mut ui, _rx) = test_ui();
         ui.running = true;
         let ids: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();
@@ -8538,7 +8601,11 @@ edited src/tui.rs
                 assert!(vis(r) <= w, "w={w} overflowed: {:?}", strip_ansi(r));
             }
             let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
-            assert_eq!(text.matches("calls").count(), 1, "calls fold into one row at w={w}: {text}");
+            if w >= 40 {
+                assert_eq!(text.matches("Explore code").count(), 1, "w={w}: {text}");
+                assert_eq!(text.matches("calls").count(), 1, "w={w}: {text}");
+            }
+            assert!(text.contains("↳"), "w={w}: {text}");
         }
         let (rows, _) = ui.frame(120, 24);
         let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
