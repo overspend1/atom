@@ -943,6 +943,8 @@ struct StreamCache {
 /// A transcript entry with its rendered rows, cached per width.
 struct Item {
     kind: Kind,
+    // Local click reverses the corresponding keyboard setting until the next global toggle.
+    flipped: bool,
     lines: Vec<String>,
     w: usize,
     /// Bytes of streamed text revealed so far (smooths bursty streams).
@@ -954,7 +956,7 @@ struct Item {
 
 impl Item {
     fn new(kind: Kind) -> Self {
-        Item { kind, lines: vec![], w: 0, shown: usize::MAX, cache: None, done_at: None }
+        Item { kind, flipped: false, lines: vec![], w: 0, shown: usize::MAX, cache: None, done_at: None }
     }
 
     /// For text that streams in: revealed progressively.
@@ -1080,6 +1082,7 @@ struct Ui {
     /// transcript sits on screen to map the mouse to it.
     select: Option<Select>,
     view_map: ViewMap,
+    click_rows: Vec<Option<usize>>,
     /// The agent's request config, a prompt being enhanced (draft, cancel),
     /// and the last rewrite (original, rewrite) so it can be undone.
     live: Option<Config>,
@@ -1186,6 +1189,7 @@ impl Ui {
             stopping: vec![],
             select: None,
             view_map: ViewMap::default(),
+            click_rows: Vec::new(),
             live: None,
             enhancing: None,
             enhanced: None,
@@ -1732,6 +1736,15 @@ impl Ui {
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
                     if let Some(s) = self.select.filter(|s| s.dragging) {
+                        if s.anchor == s.head && s.anchor == self.point(m.column, m.row)
+                            && (m.column as usize) < self.view_map.width
+                            && let Some(row) = (m.row as usize).checked_sub(self.view_map.top)
+                            && let Some(&Some(index)) = self.click_rows.get(row)
+                            && let Some(it) = self.items.get_mut(index)
+                        {
+                            it.flipped = !it.flipped;
+                            it.invalidate();
+                        }
                         let text = self.selected_text(s);
                         if s.anchor == s.head || text.is_empty() {
                             self.select = None;
@@ -2279,6 +2292,7 @@ impl Ui {
             KeyCode::Char('o') if ctrl && !alt => {
                 self.expand = !self.expand;
                 for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Think { .. })) {
+                    it.flipped = false;
                     it.invalidate();
                 }
                 self.show_toast(
@@ -2564,6 +2578,7 @@ impl Ui {
         self.select = None;
         self.expand_tools = !self.expand_tools;
         for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Tool { .. } | Kind::Group { .. })) {
+            it.flipped = false;
             it.invalidate();
         }
         self.show_toast(
@@ -3295,6 +3310,7 @@ impl Ui {
         }
         let k = overlay.len().min(view.len());
         let start = view.len() - k;
+        self.click_rows.truncate(start);
         for (j, m) in overlay.into_iter().take(k).enumerate() {
             view[start + j] = m;
         }
@@ -4213,6 +4229,7 @@ impl Ui {
 
     /// The visible transcript rows, re-rendering only items that changed.
     fn viewport(&mut self, w: usize, rows: usize) -> Vec<String> {
+        self.click_rows.clear();
         if self.items.is_empty() {
             self.last_total = 0;
             self.scroll = 0;
@@ -4240,7 +4257,8 @@ impl Ui {
                 it.w = 0;
             }
             if it.w != w || it.live() || it.animating() {
-                render_item(it, w, self.expand, self.expand_tools);
+                let flipped = it.flipped;
+                render_item(it, w, self.expand ^ flipped, self.expand_tools ^ flipped);
                 it.w = w;
             }
         }
@@ -4261,7 +4279,7 @@ impl Ui {
         let mut out = Vec::with_capacity(rows);
         let mut at = 0;
         let mut heading = None;
-        for it in &self.items {
+        for (index, it) in self.items.iter().enumerate() {
             let n = it.lines.len();
             match &it.kind {
                 Kind::Group { .. } => heading = it.lines.last(),
@@ -4274,11 +4292,14 @@ impl Ui {
                 && let Some(title) = heading
             {
                 out.push(title.clone());
+                self.click_rows.push(None);
             }
             if at + n > start {
                 for (j, l) in it.lines.iter().enumerate() {
                     if (start..end).contains(&(at + j)) {
                         out.push(l.clone());
+                        let clickable = matches!(it.kind, Kind::Tool { .. } | Kind::Think { .. }) && !l.is_empty();
+                        self.click_rows.push(clickable.then_some(index));
                     }
                 }
             }
@@ -4289,6 +4310,7 @@ impl Ui {
         }
         if out.len() > rows {
             out.remove(1); // Keep the newest call below the pinned heading.
+            self.click_rows.remove(1);
         }
         out.resize(rows, String::new());
         out
@@ -4626,7 +4648,8 @@ fn render(
                     let shim = if still() { format!("{LAVENDER}{label}{RST}") } else { shimmer_text(&label, ms, (164, 128, 224), (248, 236, 255)) };
                     let hdr = format!("{ORCHID}✻{RST} {shim} {scol}{f}{RST}");
                     v.push(if vis(&hdr) > w { trunc_styled(&hdr, w) } else { hdr });
-                    for r in &rows[rows.len().saturating_sub(4)..] {
+                    let from = if expand { 0 } else { rows.len().saturating_sub(4) };
+                    for r in &rows[from..] {
                         let line = format!("  {PLUM_FAINT}│{RST} {PLUM_MUTED}{ITALIC}{r}");
                         v.push(if vis(&line) > w { trunc_styled(&line, w) } else { line });
                     }
@@ -8564,6 +8587,43 @@ edited src/tui.rs
             assert_eq!(explore.matches("↳").count(), 2, "{text}");
             assert_eq!(update.matches("↳").count(), 2, "{text}");
         }
+    }
+
+    #[test]
+    fn clicks_toggle_only_the_target_entry() {
+        let (mut ui, _rx) = test_ui();
+        let now = Instant::now();
+        for text in ["first thought", "second thought"] {
+            ui.items.push(Item::new(Kind::Think { text: text.into(), start: now, end: Some(now) }));
+        }
+        for id in ["alpha", "beta"] {
+            ui.on_ev(Ev::Tool { round: 1, id: id.into(), name: "bash".into(), input: json!({"command": id}) });
+            ui.on_ev(Ev::ToolOut { id: id.into(), ok: true, out: format!("result-{id}") });
+        }
+        let frame = |ui: &mut Ui| ui.frame(100, 36).0.iter().map(|r| strip_ansi(r)).collect::<Vec<_>>();
+        let mut rows = frame(&mut ui);
+        for (label, nth, visible) in [
+            ("Thought for", 1, [false,true,false,false]),
+            ("alpha", 0, [false,true,true,false]),
+            ("beta", 0, [false,true,true,true]),
+            ("alpha", 0, [false,true,false,true]),
+            ("Thought for", 1, [false,false,false,true]),
+            ("beta", 0, [false,false,false,false]),
+            ("alpha", 0, [false,false,true,false]),
+        ] {
+            let row = rows.iter().enumerate().filter(|(_, s)| s.contains(label)).nth(nth).unwrap().0;
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                ui.handle(Msg::Term(Event::Mouse(event::MouseEvent { kind, column: 5, row: row as u16, modifiers: KeyModifiers::NONE })));
+            }
+            rows = frame(&mut ui);
+            let text = rows.join("\n");
+            assert_eq!(["first thought", "second thought", "result-alpha", "result-beta"].map(|s| text.contains(s)), visible);
+        }
+        ui.toggle_expand_tools();
+        let all = frame(&mut ui).join("\n");
+        assert!(all.contains("result-alpha") && all.contains("result-beta"));
+        ui.toggle_expand_tools();
+        assert!(!frame(&mut ui).join("\n").contains("result-"));
     }
 
     #[test]
