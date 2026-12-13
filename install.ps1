@@ -1,7 +1,7 @@
 # Install Atom for the current Windows user. No administrator access needed.
 & {
     $ErrorActionPreference = 'Stop'
-    $version = '0.2.5'
+    $version = '0.2.6'
     $base = "https://github.com/riz3y0/atom/releases/download/v$version"
     $asset = 'atom-windows-x86_64.exe'
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Atom needs 64-bit Windows.' }

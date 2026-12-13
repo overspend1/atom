@@ -1238,10 +1238,11 @@ impl Api {
         let mut b = json!({
             "model": self.cfg.model,
             "instructions": system,
-            "input": input,
             "stream": true,
             "store": !chatgpt,
         });
+        // Move the entire transcript instead of copying it through json!.
+        b["input"] = Value::Array(input);
         if let Some(id) = prev {
             b["previous_response_id"] = id.into();
         }
@@ -1297,6 +1298,8 @@ pub fn shared_http() -> crate::http::Client {
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_per_read(Some(Duration::from_secs(600)))
+            // Tool runs can outlast ureq's 15s default. Probe on reuse instead of aging out.
+            .max_idle_age(Duration::MAX)
             .max_idle_connections_per_host(8)
             .build())
     })
@@ -4133,9 +4136,12 @@ data: {"type":"message_stop"}
         let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
         let seen_c = seen.clone();
         std::thread::spawn(move || {
+            let mut socket = None;
             for step in 0..4 {
-                let Ok((mut s, _)) = listener.accept() else { break };
+                let mut s = socket.take().unwrap_or_else(|| listener.accept().unwrap().0);
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let req = read_http_req(&mut s);
+                assert_eq!(req.0, "/v1/responses");
                 seen_c.lock().unwrap().push(req);
                 let (status, ctype, body) = match step {
                     0 => (
@@ -4173,8 +4179,10 @@ data: {"type":"message_stop"}
                         ),
                     ),
                 };
-                let resp = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                let _ = s.write_all(resp.as_bytes());
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                s.write_all(resp.as_bytes()).unwrap();
+                // Require the tool result on this socket, then drop it without Connection: close.
+                if step == 0 { socket = Some(s); }
             }
         });
 

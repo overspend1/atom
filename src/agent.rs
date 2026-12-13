@@ -505,8 +505,36 @@ pub fn cancel_call(id: &str) -> bool {
     running.iter().find(|(k, _)| k == id).map(|(_, f)| f.store(true, Relaxed)).is_some()
 }
 
-/// Run one call on its own thread, passing the turn's cancel on to it, and
-/// retry a read-only call that failed for a passing reason (at most twice).
+// Reuse idle threads, never queue behind a blocking tool or its cancellation monitor.
+fn spawn_tool(f: impl FnOnce() + Send + 'static) {
+    type Work = Box<dyn FnOnce() + Send>;
+    static IDLE: Mutex<Vec<mpsc::Sender<Work>>> = Mutex::new(Vec::new());
+    let mut work: Work = Box::new(f);
+    {
+        let mut idle = IDLE.lock().unwrap();
+        while let Some(tx) = idle.pop() {
+            match tx.send(work) {
+                Ok(()) => return,
+                Err(e) => work = e.0,
+            }
+        }
+    }
+    thread::spawn(move || {
+        let (tx, rx) = mpsc::channel::<Work>();
+        loop {
+            work();
+            {
+                let mut idle = IDLE.lock().unwrap();
+                if idle.len() >= 8 { return; }
+                idle.push(tx.clone());
+            }
+            let Ok(next) = rx.recv() else { return };
+            work = next;
+        }
+    });
+}
+
+/// Propagate turn cancellation and retry transient read-only failures at most twice.
 fn run_call(name: String, input: Value, ctx: Ctx, turn: Arc<AtomicBool>, mine: Arc<AtomicBool>, tail: Arc<dyn Fn(String) + Send + Sync>) -> (bool, String) {
     let read_only = matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "fetch" | "search");
     let stopped = || turn.load(Relaxed) || mine.load(Relaxed);
@@ -514,7 +542,7 @@ fn run_call(name: String, input: Value, ctx: Ctx, turn: Arc<AtomicBool>, mine: A
     for attempt in 1..=3 {
         let (tx, rx) = mpsc::channel();
         let (n, i, c, m, t) = (name.clone(), input.clone(), ctx.clone(), mine.clone(), tail.clone());
-        thread::spawn(move || {
+        spawn_tool(move || {
             // A panic in a tool must still finish the call: otherwise the UI
             // spins on it, and the agent waits for a result that never comes.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::run(&n, &i, &c, &m, &|s| t(s))))
@@ -532,8 +560,7 @@ fn run_call(name: String, input: Value, ctx: Ctx, turn: Arc<AtomicBool>, mine: A
         if mine.load(Relaxed) && !turn.load(Relaxed) {
             return (false, format!("cancelled by the user\n{out}").trim_end().to_string());
         }
-        let failure = recovery::classify(&name, &out);
-        if ok || !read_only || attempt == 3 || stopped() || !failure.transient() {
+        if ok || !read_only || attempt == 3 || stopped() || !recovery::classify(&name, &out).transient() {
             if errors.is_empty() {
                 return (ok, out);
             }
@@ -863,7 +890,7 @@ impl Exec {
         if sub.is_none() {
             RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push((id, mine.clone()));
         }
-        thread::spawn(move || {
+        spawn_tool(move || {
             let t = tx.clone();
             let tail = move |s| {
                 let _ = t.send(Job::Tail(i, s));
@@ -3453,6 +3480,10 @@ impl Agent {
     /// superseded reads, old base64 media attachments, and old unsigned OpenAI reasoning.
     pub fn micro_prune(&mut self, keep_recent_rounds: usize) -> u64 {
         let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, keep_recent_rounds, self.keep_tool_reasoning());
+        self.apply_prune(plan)
+    }
+
+    fn apply_prune(&mut self, plan: PrunePlan) -> u64 {
         let saved_tokens = plan.saved_tokens();
         if saved_tokens == 0 {
             return 0;
@@ -3564,19 +3595,15 @@ impl Agent {
         if self.context_mode == "cache" || self.msgs.is_empty() {
             return;
         }
-        let est = self.estimate_tokens().max(self.stats.ctx);
         let cache_ttl_secs = self.cache_ttl_secs();
         let cache_cold = self.resumed_cold
             || self.last_api_at.is_some_and(|t| t.elapsed().as_secs() >= cache_ttl_secs);
-        let prunable = self.estimate_prunable_tokens(4);
-        // Dead tool output is dead weight, so drop it as soon as it is worth
-        // dropping; the cache-aware rule below decides whether this turn pays for it.
-        let eager = if est >= 12_000 && prunable >= 1_500 {
-            true
-        } else if est >= 6_000 {
-            plan_micro_prune(&self.msgs, &self.tctx.cwd, 4, self.keep_tool_reasoning()).has_superseded
-        } else {
-            false
+        let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, 4, self.keep_tool_reasoning());
+        let prunable = plan.saved_tokens();
+        if prunable == 0 { return; }
+        let eager = || {
+            let est = self.estimate_tokens().max(self.stats.ctx);
+            (est >= 12_000 && prunable >= 1_500) || (est >= 6_000 && plan.has_superseded)
         };
         // Uncached provider (observed 0 cache_read & 0 cache_write on a large reply):
         // zero cache penalty, so prune eagerly to keep every request lean.
@@ -3584,10 +3611,10 @@ impl Agent {
         let should_prune = if self.context_mode == "slim" {
             // Explicit `on`: not adaptive, prune on every turn, whatever the
             // provider charges for a re-sent token.
-            eager || (cache_cold && prunable >= 3_000)
+            (cache_cold && prunable >= 3_000) || eager()
         } else if self.slim_active() && uncached_now {
             // `auto` that has flipped itself on for an uncached provider.
-            eager
+            eager()
         } else {
             // `auto` on a cached provider: decide every turn from the cache
             // share the provider just reported, so a degraded prefix is
@@ -3605,7 +3632,7 @@ impl Agent {
             }
         };
         if should_prune {
-            let saved = self.micro_prune(4);
+            let saved = self.apply_prune(plan);
             if saved >= 1_500 {
                 emit(Ev::Stats(self.stats()));
                 emit(Ev::Status(format!("slimmed ~{}k stale tokens", (saved + 500) / 1000)));
@@ -6451,6 +6478,24 @@ pub fn print_mode(cfg: Config, mut prompt: String, resume: bool, json_out: bool)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_tool_dispatch() {
+        let mut times = Vec::new();
+        for _ in 0..1000 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let start = std::time::Instant::now();
+            super::spawn_tool(move || {
+                let (done, wait) = std::sync::mpsc::channel();
+                super::spawn_tool(move || done.send(()).unwrap());
+                tx.send(wait.recv().unwrap()).unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        eprintln!("nested dispatch p50 {:?}, p95 {:?}", times[500], times[950]);
+    }
+
     use super::*;
 
     type Bodies = Arc<Mutex<Vec<Value>>>;
