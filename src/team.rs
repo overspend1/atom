@@ -152,17 +152,17 @@ pub struct Spawn {
     pub models: Vec<String>,
 }
 
-pub const MATE: &str = "You are teammate {name} in a team led by the main agent. Use the agent tool to message others (to: main, a teammate's name, or all), check status, propose ideas and vote on proposals. Your final message each turn is your report to main; then you wait for messages.";
+pub const MATE: &str = "You are teammate {name} in a team led by the main agent. Use the agent tool to message others (to: main, a teammate's name, or all), check status, propose ideas and vote on proposals. Your final message each turn is your report to main; end your turn and new messages resume you automatically.";
 
 pub fn def() -> Value {
     json!({
         "name": "agent",
-        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). Agents are PUSH-NOTIFIED: when an agent finishes or messages you, atom delivers its report and wakes you automatically even after your turn ends. NEVER poll status or watch in a loop or sleep waiting for agents — continue other work or end your turn cleanly and let them finish on their own. spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}: one-shot summary (never loop). watch {name}: inspect recent tool calls/changed files (use for stuck alerts or review, never to poll). redirect {name, text}: stop what it's doing now and continue with your correction. wait {seconds?}: block until a message or report arrives. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
+        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). Agents are PUSH-NOTIFIED: when an agent finishes or messages you, atom delivers its report and wakes you automatically even after your turn ends. NEVER poll status or watch in a loop or sleep waiting for agents — continue other work or end your turn cleanly and let them finish on their own. spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}: one-shot summary (never loop). watch {name}: inspect recent tool calls/changed files (use for stuck alerts or review, never to poll). redirect {name, text}: stop what it's doing now and continue with your correction. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
         "input_schema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["spawn", "message", "status", "watch", "redirect", "wait", "pause", "resume", "stop", "propose", "vote", "decide", "models"]},
+            "action": {"type": "string", "enum": ["spawn", "message", "status", "watch", "redirect", "pause", "resume", "stop", "propose", "vote", "decide", "models"]},
             "name": {"type": "string"}, "prompt": {"type": "string"}, "model": {"type": "string"}, "fork": {"type": "boolean"},
             "to": {"type": "string"}, "text": {"type": "string"}, "id": {"type": "integer"},
-            "approve": {"type": "boolean"}, "accept": {"type": "boolean"}, "seconds": {"type": "integer"}
+            "approve": {"type": "boolean"}, "accept": {"type": "boolean"}
         }, "required": ["action"]},
     })
 }
@@ -175,7 +175,7 @@ pub fn summary(i: &Value) -> String {
 }
 
 /// One `agent` tool call from `who` ("main" or a teammate's name).
-pub fn act(who: &str, i: &Value, spawn: Option<Spawn>, cancel: &AtomicBool) -> (bool, String) {
+pub fn act(who: &str, i: &Value, spawn: Option<Spawn>) -> (bool, String) {
     let s = |k: &str| i[k].as_str().unwrap_or("").trim().to_string();
     let main = who == "main";
     let r = match i["action"].as_str().unwrap_or("") {
@@ -188,7 +188,6 @@ pub fn act(who: &str, i: &Value, spawn: Option<Spawn>, cancel: &AtomicBool) -> (
         "watch" => watch(&s("name")),
         "redirect" if main => redirect(&s("name"), &s("text")),
         "redirect" => Err("only the main agent redirects agents; message them instead".into()),
-        "wait" => Ok(wait(who, i["seconds"].as_u64().unwrap_or(60).clamp(1, 600), cancel)),
         "pause" | "stop" if !main => Err("only the main agent can pause or stop agents".into()),
         "pause" => halt(&s("name"), Status::Paused),
         "stop" => halt(&s("name"), Status::Stopped),
@@ -614,34 +613,6 @@ fn status(name: &str) -> String {
         out.push(format!("proposal {} by {}: {} ({} votes)", p.id, p.by, p.text.lines().next().unwrap_or(""), p.votes.len()));
     }
     out.join("\n")
-}
-
-/// Until something arrives for `who` (or the time is up).
-fn wait(who: &str, secs: u64, cancel: &AtomicBool) -> String {
-    let end = Instant::now() + Duration::from_secs(secs);
-    let mut t = team();
-    loop {
-        let got: Vec<String> = if who == "main" {
-            std::mem::take(&mut t.main)
-        } else {
-            match find(&mut t, who) {
-                Some(m) => {
-                    let mut v: Vec<String> = std::mem::take(&mut m.inbox);
-                    v.extend(m.steer.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
-                    v
-                }
-                None => vec![],
-            }
-        };
-        if !got.is_empty() {
-            save_meta(&t);
-            return got.join("\n\n");
-        }
-        if Instant::now() >= end || cancel.load(Relaxed) {
-            return format!("nothing arrived in {secs}s");
-        }
-        t = CHANGED.wait_timeout(t, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
-    }
 }
 
 /// What an agent has been doing: its recent calls with outcomes and the

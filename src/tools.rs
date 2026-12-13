@@ -666,7 +666,7 @@ pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
          "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "max seconds to block in non-interactive runs; interactive runs hand long commands back as a job instead"}, "background": {"type": "boolean", "description": "run detached (servers, watchers, long builds); returns a job id"}}), &["command"])},
         {"name": "elevate", "description": "Run a shell command as root. The first call asks the user for their password once in a desktop dialog (pkexec) and installs a session-scoped sudo rule; every later call runs with no prompt, and the rule is removed when atom exits. Use it for system work (package managers, /etc, services, system files) instead of `sudo` inside bash. The command runs in the project directory with root's HOME.",
          "input_schema": obj(json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "max seconds to block in non-interactive runs; interactive runs hand long commands back as a job instead"}, "background": {"type": "boolean", "description": "run detached; returns a job id"}}), &["command"])},
-        {"name": "job", "description": "Background jobs: no id lists them; with id returns the output produced since your last check plus the status, immediately — it never waits for the job to finish. kill=true stops it. A running job wakes you on its own when it finishes, so check once (or do other work) and let it report; never poll it in a loop.",
+        {"name": "job", "description": "Background jobs: omit id to list, provide id for current status and new output, or set kill=true with id to stop. Completion reports arrive automatically. Do not poll.",
          "input_schema": obj(json!({"id": {"type": "integer"}, "kill": {"type": "boolean"}}), &[])},
         {"name": "read", "description": "Read a text file with line numbers, or inspect an image (PNG/JPEG/GIF/WebP) or PDF. Use `symbol` to read ONLY the exact fn/struct/class/method body of a named symbol (saves 80-95% tokens), `paths` to batch-read up to 10 files in a single call, or `offset` (1-based) and `limit` for line ranges. A long file read without a range ends with an outline of its definitions: read those ranges. A directory lists its entries. Re-reading an unchanged file range returns a short notice.",
          "input_schema": obj(json!({"path": {"type": "string", "description": "file or directory path (omit when using paths)"}, "symbol": {"type": "string", "description": "read only the exact definition span (fn/struct/class/method) of this symbol in path"}, "paths": {"type": "array", "items": {"type": "string"}, "description": "batch-read up to 10 files in a single call"}, "offset": {"type": "integer", "description": "1-based starting line"}, "limit": {"type": "integer", "description": "max lines to return"}}), &[])},
@@ -2196,7 +2196,7 @@ fn bash_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String), no
     };
     let background = i["background"].as_bool() == Some(true);
     if !background && is_bare_sleep_poll(cmd) {
-        return Err("blocked: don't poll with bare `sleep`! Wait for background job or agent completion notifications, or use a bounded readiness check (`timeout 15 bash -c 'until <condition>; do sleep 0.2; done'`) instead of blind sleeps.".into());
+        return Err("blocked: don't poll with bare `sleep`! Jobs and agents report automatically. For servers use a bounded readiness check (`timeout 15 bash -c 'until <condition>; do sleep 0.2; done'`) instead of blind sleeps.".into());
     }
     // Strict tool routing lives in the instructions, not in a wall: a command
     // that reimplements a tool still runs, and the prompt says which tool to
@@ -2840,7 +2840,7 @@ fn to_background(cmd: &str, sh: Shell, why: &str, session_id: u64) -> String {
     js.push(BgJob { id, session_id, cmd: cmd.to_string(), child: sh.child, log: sh.log.clone(), seen: 0, reported: false });
     let so_far = if size == 0 { "no output yet".to_string() } else { format!("{} KB of output so far", size.div_ceil(1024)) };
     format!(
-        "[{why} as job {id}: {so_far}, streaming to {} (not shown here). Its stdout, stderr and exit status arrive as a message when it exits; use job with id {id} to check on it meanwhile, or read the log.]",
+        "[{why} as job {id}: {so_far}, streaming to {} (not shown here). Its stdout, stderr and exit status arrive as a message when it exits.]",
         sh.log.display()
     )
 }

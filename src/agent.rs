@@ -58,7 +58,7 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 
 # Process & Async Discipline
 - Start temporary servers with bash(background: true), bound to loopback. Keep the returned ID; stop only your job with job(id: N, kill: true). Never use `&`, `pkill -f`, `killall` or port-wide kills for cleanup: they can kill your shell or unrelated work. Never kill your shell, parent or Atom.
-- Never poll with bare `sleep` (`sleep 5 && ...`), and never loop on a job: a job check returns at once with whatever it has printed, and a running job wakes you on its own when it finishes (in code mode, `atom.job(id=...)`). To wait for a server or port, use a bounded readiness loop (`timeout 15 bash -c 'until <check>; do sleep 0.2; done'`).
+- Never sleep or poll for jobs. Completion reports arrive automatically, even after your turn ends. Continue independent work or end your turn. To wait for a server or port, use a bounded readiness loop (`timeout 15 bash -c 'until <check>; do sleep 0.2; done'`).
 - Never poll background subagents or team agents! Both `task(background: true)` and `agent(action: \"spawn\")` are push-notified: when they finish, `atom` delivers their report automatically and wakes you up even if you stop. Do NOT call `agent(action: \"status\")` or `agent(action: \"watch\")` in a loop — either continue doing other useful work OR finish your turn cleanly and let them complete on their own!
 
 # Tools
@@ -102,7 +102,7 @@ fn compact_prompt(scope: &str) -> String {
     format!(
         "[atom: the context limit is near, so {scope} will now be replaced by your summary.]
 Write a fresh handoff targeting 1200 tokens. Merge earlier summaries by meaning. Drop duplicates and superseded details. Do not copy logs or the retained tail. No tools or preamble.
-## Resume: first give the last confirmed action and result, then the exact next unfinished action (path, symbol or command). Include pending job IDs and what to wait for. If finished, say what remains to report.
+## Resume: first give the last confirmed action and result, then the exact next unfinished action (path, symbol or command). Include pending job IDs and what their completion reports will resolve. If finished, say what remains to report.
 ## Goal: current request, corrections, constraints and acceptance criteria still in force.
 ## State: unverified edits, blockers, failed approaches and why. Distinguish observed facts from hypotheses. Use the newest evidence, including the retained tail, to avoid stale next steps.
 ## Done: group completed work by outcome with concise verification evidence.
@@ -870,7 +870,7 @@ impl Exec {
             let spawn = self.sub.clone().map(|cfg| crate::team::Spawn { cfg, ctx: ctx.clone(), auto: auto.clone(), providers: self.providers.clone(), fork: fork.clone(), parent, home, models });
             let who = self.who.clone();
             thread::spawn(move || {
-                let (ok, out) = crate::team::act(&who, &input, spawn, &cancel);
+                let (ok, out) = crate::team::act(&who, &input, spawn);
                 let _ = tx.send(Job::Done(i, ok, out));
             });
             return;
@@ -7246,8 +7246,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         crate::team::attach(&dir);
-        let no = AtomicBool::new(false);
-        let act = |who: &str, i: Value| crate::team::act(who, &i, Some(spawner(&cfg, vec![])), &no);
+        let act = |who: &str, i: Value| crate::team::act(who, &i, Some(spawner(&cfg, vec![])));
         assert!(act("main", json!({"action": "spawn", "name": "ann", "prompt": "audit parser"})).0);
         assert!(act("main", json!({"action": "spawn", "name": "bob", "prompt": "write tests"})).0);
         let got = main_hears(&|s| s.contains("agent ann reports") && s.contains("agent bob reports"));
@@ -7312,7 +7311,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         crate::team::attach(&dir);
-        let (ok, out) = crate::team::act("main", &json!({"action": "spawn", "name": "far", "prompt": "elsewhere", "model": "other:big-model"}), Some(spawner(&cfg, vec![p])), &AtomicBool::new(false));
+        let (ok, out) = crate::team::act("main", &json!({"action": "spawn", "name": "far", "prompt": "elsewhere", "model": "other:big-model"}), Some(spawner(&cfg, vec![p])));
         assert!(ok && out.contains("other:big-model"), "{out}");
         main_hears(&|s| s.contains("agent far reports"));
         let b = other_bodies.lock().unwrap();
@@ -7461,8 +7460,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         crate::team::attach(&dir);
-        let no = AtomicBool::new(false);
-        let act = |who: &str, i: Value| crate::team::act(who, &i, Some(spawner(&cfg, vec![])), &no);
+        let act = |who: &str, i: Value| crate::team::act(who, &i, Some(spawner(&cfg, vec![])));
         assert!(act("main", json!({"action": "spawn", "name": "rex", "prompt": "read missing.txt"})).0);
         let got = main_hears(&|s| s.contains("agent rex reports"));
         assert!(got.contains("agent rex may be stuck: its last 3 tool calls failed"), "{got}");
@@ -7828,20 +7826,19 @@ mod tests {
             _ => (200, sse(json!({"content": "done editing"}), "stop")),
         });
         crate::team::attach(&dir);
-        let no = AtomicBool::new(false);
         let sp = || {
             let mut ctx = Ctx::new(dir.clone());
             ctx.spill = dir.clone();
             ctx.set_lsp(false);
             crate::team::Spawn { cfg: cfg.clone(), ctx, auto: Arc::new(AtomicBool::new(true)), providers: vec![], fork: None, parent: Some(cfg.clone()), home: None, models: vec![] }
         };
-        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "dev", "prompt": "edit files"}), Some(sp()), &no).0);
+        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "dev", "prompt": "edit files"}), Some(sp())).0);
         let got = main_hears(&|s| s.contains("agent dev reports"));
         assert!(got.contains("[files changed: good.rs]"), "{got}");
         assert!(!got.contains("missing.rs"), "failed edit must NOT appear in changed files: {got}");
 
         // Verify unread main queue and steer persist across attach()!
-        assert!(crate::team::act("dev", &json!({"action": "message", "to": "main", "text": "unread-news-123"}), None, &no).0);
+        assert!(crate::team::act("dev", &json!({"action": "message", "to": "main", "text": "unread-news-123"}), None).0);
         crate::team::shutdown();
         crate::team::attach(&dir);
         let restored = crate::team::take_main().join("\n");
@@ -7872,25 +7869,24 @@ mod tests {
             (200, sse(json!({"content": "edited shared.rs"}), "stop"))
         });
         crate::team::attach(&dir);
-        let no = AtomicBool::new(false);
         let sp = || {
             let mut ctx = Ctx::new(dir.clone());
             ctx.spill = dir.clone();
             ctx.set_lsp(false);
             crate::team::Spawn { cfg: cfg.clone(), ctx, auto: Arc::new(AtomicBool::new(true)), providers: vec![], fork: None, parent: Some(cfg.clone()), home: None, models: vec![] }
         };
-        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "a1", "prompt": "edit shared"}), Some(sp()), &no).0);
+        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "a1", "prompt": "edit shared"}), Some(sp())).0);
         let got1 = main_hears(&|s| s.contains("agent a1 reports"));
         assert!(got1.contains("edited shared.rs"), "{got1}");
 
         // Second active teammate edits the same file (after reading/creating fresh); main gets conflict warning.
         fs::remove_file(dir.join("shared.rs")).unwrap();
-        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "a2", "prompt": "edit shared too"}), Some(sp()), &no).0);
+        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "a2", "prompt": "edit shared too"}), Some(sp())).0);
         let got2 = main_hears(&|s| s.contains("agent a2 reports"));
         assert!(got2.contains("file conflict warning") && got2.contains("shared.rs") && got2.contains("a1"), "{got2}");
 
         // Teammate error after narration + tool call must report failure and clear stale preamble.
-        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "err1", "prompt": "trigger-error"}), Some(sp()), &no).0);
+        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "err1", "prompt": "trigger-error"}), Some(sp())).0);
         let got3 = main_hears(&|s| s.contains("agent err1 reports"));
         assert!(got3.contains("(failed:") && !got3.contains("stale preamble"), "{got3}");
 
@@ -8101,7 +8097,6 @@ mod tests {
         });
 
         crate::team::attach(&dir);
-        let no = AtomicBool::new(false);
         let sp = || {
             let mut ctx = Ctx::new(dir.clone());
             ctx.spill = dir.clone();
@@ -8110,10 +8105,10 @@ mod tests {
         };
 
         // Case 1: redirect followed by stop -> must stay stopped and NOT run redirected turn.
-        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "s1", "prompt": "work 1"}), Some(sp()), &no).0);
+        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "s1", "prompt": "work 1"}), Some(sp())).0);
         start_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(crate::team::act("main", &json!({"action": "redirect", "name": "s1", "text": "do X instead"}), None, &no).0);
-        assert!(crate::team::act("main", &json!({"action": "stop", "name": "s1"}), None, &no).0);
+        assert!(crate::team::act("main", &json!({"action": "redirect", "name": "s1", "text": "do X instead"}), None).0);
+        assert!(crate::team::act("main", &json!({"action": "stop", "name": "s1"}), None).0);
         let _ = rel_tx.send(());
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while crate::team::running() > 0 && std::time::Instant::now() < deadline {
@@ -8124,10 +8119,10 @@ mod tests {
         assert_eq!(bodies.lock().unwrap().len(), 1, "stopped teammate must not start redirected turn");
 
         // Case 2: redirect followed by pause -> must stay paused and NOT run redirected turn.
-        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "p1", "prompt": "work 2"}), Some(sp()), &no).0);
+        assert!(crate::team::act("main", &json!({"action": "spawn", "name": "p1", "prompt": "work 2"}), Some(sp())).0);
         start_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(crate::team::act("main", &json!({"action": "redirect", "name": "p1", "text": "do Y instead"}), None, &no).0);
-        assert!(crate::team::act("main", &json!({"action": "pause", "name": "p1"}), None, &no).0);
+        assert!(crate::team::act("main", &json!({"action": "redirect", "name": "p1", "text": "do Y instead"}), None).0);
+        assert!(crate::team::act("main", &json!({"action": "pause", "name": "p1"}), None).0);
         let _ = rel_tx.send(());
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while crate::team::running() > 0 && std::time::Instant::now() < deadline {
