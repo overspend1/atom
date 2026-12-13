@@ -160,7 +160,11 @@ impl Config {
 
     /// OpenAI wire protocol preference from `config.json` (`"auto"`, `"responses"`, `"completions"`).
     pub fn wire(&self) -> &str {
-        self.raw["wire"].as_str().filter(|s| !s.is_empty()).unwrap_or("auto")
+        let wire = self.raw["wire"].as_str().filter(|s| !s.is_empty()).unwrap_or("auto");
+        if self.auth == Auth::OpenAI && wire.eq_ignore_ascii_case("auto") && self.raw["base_url"].as_str().is_some_and(|url| url.trim_end_matches('/').ends_with("/responses")) {
+            return "responses";
+        }
+        wire
     }
 
     /// An explicit ceiling on the context sent per request (`"working_set": N`,
@@ -414,7 +418,11 @@ fn parse(v: &Value) -> Option<Config> {
     let base_url = match auth {
         Auth::Claude => "https://api.anthropic.com".into(),
         Auth::Anthropic => s("base_url").unwrap_or_else(|| "https://api.anthropic.com".into()),
-        Auth::OpenAI => s("base_url").unwrap_or_else(|| "https://api.openai.com/v1".into()),
+        Auth::OpenAI => {
+            let url = s("base_url").unwrap_or_else(|| "https://api.openai.com/v1".into());
+            let base = url.trim_end_matches('/');
+            base.strip_suffix("/responses").unwrap_or(base).to_string()
+        }
         Auth::Google => s("base_url").unwrap_or_else(|| ANTIGRAVITY_ENDPOINTS[0].into()),
         Auth::ChatGpt => s("base_url").unwrap_or_else(|| CHATGPT_BASE.into()),
     }
@@ -584,7 +592,11 @@ pub fn login() -> Res<()> {
         println!("  {:>2}) {}", opts.len(), opts.last().unwrap().0);
     }
     println!("other:");
-    for (label, auth) in [("OpenAI-compatible endpoint (any URL)", "openai"), ("Anthropic-compatible endpoint (any URL)", "anthropic")] {
+    for (label, auth) in [
+        ("OpenAI-compatible endpoint (any URL)", "openai"),
+        ("OpenAI Responses (custom /v1/responses)", "responses"),
+        ("Anthropic-compatible endpoint (any URL)", "anthropic"),
+    ] {
         opts.push((label.into(), String::new(), auth, String::new(), None));
         println!("  {:>2}) {label}", opts.len());
     }
@@ -606,9 +618,11 @@ pub fn login() -> Res<()> {
             chatgpt_login()?;
         }
     }
+    let responses = auth == "responses";
+    let auth = if responses { "openai" } else { auth };
     let mut p = json!({"auth": auth});
     if !matches!(auth, "claude" | "google" | "chatgpt") {
-        let base = if base.is_empty() { ask("base url: ")? } else { base };
+        let base = if responses { ask("Responses URL (ending in /v1 or /v1/responses): ")? } else if base.is_empty() { ask("base url: ")? } else { base };
         if base.is_empty() {
             return Err("base url is required".into());
         }
@@ -622,7 +636,8 @@ pub fn login() -> Res<()> {
         if name.is_empty() {
             name = short_name(&host(&base));
         }
-        p["base_url"] = base.trim_end_matches('/').into();
+        let base = base.trim_end_matches('/');
+        p["base_url"] = if responses && !base.ends_with("/responses") { format!("{base}/responses").into() } else { base.into() };
         p["api_key"] = key.into();
     }
     // Check the credentials: list the models (and their context windows).
@@ -2028,6 +2043,10 @@ mod tests {
         assert!(def.lsp_enabled());
         assert!(!def.sandbox());
         assert!(def.adaptive_effort());
+
+        let proxy = parse(&json!({"auth": "openai", "base_url": "https://proxy.test/api/v1/responses/"})).unwrap();
+        assert_eq!(proxy.base_url, "https://proxy.test/api/v1");
+        assert_eq!(proxy.wire(), "responses");
 
         let empty_wire = parse(&json!({"auth": "openai", "wire": ""})).unwrap();
         assert_eq!(empty_wire.wire(), "auto");
