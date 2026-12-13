@@ -684,7 +684,7 @@ pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
          "input_schema": obj(json!({"pattern": {"type": "string"}, "path": {"type": "string", "description": "file or directory, default ."}, "glob": {"type": "string", "description": "file filter, e.g. *.rs"}, "ignore_case": {"type": "boolean"}, "context": {"type": "integer", "description": "lines around each match, 0-5"}, "files_only": {"type": "boolean"}, "max": {"type": "integer", "description": "max result lines, default 100"}}), &["pattern"])},
         {"name": "glob", "description": "List files matching a glob (e.g. src/**/*.rs, *.toml), newest first, respecting .gitignore. Use instead of bash find or ls.",
          "input_schema": obj(json!({"pattern": {"type": "string"}, "path": {"type": "string", "description": "directory, default ."}}), &["pattern"])},
-        {"name": "todo", "description": "Plan and track a multi-step task (3+ steps). Each call replaces the whole list; set items to doing or done as you go.",
+        {"name": "todo", "description": "Track outcomes for substantial multi-stage work only. Each call replaces the whole list; keep completed items and update status as you go.",
          "input_schema": obj(json!({"items": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "doing", "done"]}}, "required": ["text"]}}}), &["items"])},
         {"name": "python", "description": python_description(),
          "input_schema": obj(json!({"code": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds, default 60, max 600"}, "reset": {"type": "boolean", "description": "start a fresh interpreter first"}}), &["code"])},

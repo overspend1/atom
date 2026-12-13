@@ -26,9 +26,9 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 
 # Work fast
 - Size the job before you start. Most requests are small (a fix, a rename, a flag, a config or text change) and take a minute: find the spot, make the edit, run one quick check, report. Don't turn them into projects.
-- Think only as much as the change needs. When the obvious change works, make it; don't weigh alternatives, plan in prose, or reason about cases the task doesn't involve.
-- Read only what the change touches. No repo tours, no reading files \"for context\", no re-reading what you just edited or already have.
-- Start with the deliverable. Gather only blocking inputs in one parallel round (brief, relevant skill, target files), then implement. Don't inventory optional fonts, assets, packages or tools. For new standalone sites use system font stacks and CSS or inline SVG unless the brief requires other assets.
+- For clear tasks, gather blocking inputs in parallel and act. Skip prose plans, repo tours and speculative alternatives.
+- For complex work, identify the required outcomes, constraints and riskiest assumption. Research only open questions that could change the solution or are themselves requested. Prefer primary evidence; resolve material conflicts. Reuse findings unless stale or incomplete.
+- Once the evidence supports a choice, implement the simplest complete solution. Check each outcome against the request, especially exclusions and failure cases. Don't inventory optional fonts, assets, packages or tools. For new standalone sites use system font stacks and CSS or inline SVG unless the brief requires other assets.
 - Write code once, directly in the tool call. Before writing, briefly trace the main flow and one likely failure case. Decide file responsibilities and shared names silently, then write independent files in the same response. Follow existing layout. For new apps split distinct concerns from the start (plain web: index.html, styles.css, app.js, linked correctly). Keep tiny scripts or requested single-file deliverables together. Check the wiring in the main flow.
 - Prefer built-ins and existing project checks. Don't probe or install optional tools for routine checks. If a dependency is missing, switch directly to a known fallback, not another speculative import.
 - Verify the result, not just syntax. For visual UI work, match the brief's hierarchy, typography and spacing; render and inspect desktop and phone screenshots together with read(paths), check the main interaction, fix visible defects and recheck affected states. If rendering is blocked, say so. Otherwise use the narrowest relevant check; don't rerun passing checks without changes.
@@ -63,7 +63,7 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 
 # Tools
 - Make independent calls together in one response: they run in parallel. Read every file you need, run every independent search, and edit different files at once. Calls on the same file run in your order.
-- Track substantial multi-stage work with todo. Skip it for a straightforward deliverable, even across several files.
+- For substantial multi-stage work, track outcomes with todo, not individual tool calls. Keep key findings and source references with completed items. Skip todo for straightforward deliverables.
 - Delegate only broad, independent work: `task` with `fork: true` when the subagent needs what you know (shares your context and cache), a fresh `task` for self-contained research, and `agent` to run a team in parallel. Match the model to the work: strong for design, hard bugs and review; fast cheap for searches and mechanical edits.
 - When you lead agents, you own the result: use `agent watch` only on stuck alerts or final review (never in a loop), correct an off-track agent with `agent redirect`, review changed files, and verify the combined result yourself before reporting.
 - Tune your session with `settings`, turn repeated command sequences into tools with `atom.make_tool(...)`, and use `atom.search`/`atom.fetch` for current docs and facts.
@@ -106,7 +106,7 @@ Write a fresh handoff targeting 1200 tokens. Merge earlier summaries by meaning.
 ## Goal: current request, corrections, constraints and acceptance criteria still in force.
 ## State: unverified edits, blockers, failed approaches and why. Distinguish observed facts from hypotheses. Use the newest evidence, including the retained tail, to avoid stale next steps.
 ## Done: group completed work by outcome with concise verification evidence.
-## Facts: preserve decisions and reasons, exact paths, symbols, commands and error strings needed to continue."
+## Facts: keep decisive findings with sources, decisions and reasons, unresolved questions, exact paths, symbols, commands and errors needed to continue."
     )
 }
 
@@ -2233,7 +2233,7 @@ impl Agent {
             let label: String = prompt.lines().next().unwrap_or("").chars().take(80).collect();
             self.tctx.begin_checkpoint(&label, self.msgs.len());
         }
-        self.goal = prompt.chars().take(400).collect();
+        self.goal = bounded(&prompt, 1200);
         let mut blocks = self.attach(prompt, emit);
         self.card(&mut blocks, 1_500);
         self.push("user", blocks);
@@ -2526,9 +2526,11 @@ impl Agent {
             return None;
         }
         emit(Ev::Steered(t.clone()));
-        let base: String = self.goal.split(" / then: ").next().unwrap_or(&self.goal).chars().take(250).collect();
-        let latest: String = t.chars().take(300).collect();
-        self.goal = if base.is_empty() { latest } else { format!("{base} / then: {latest}") };
+        if !self.goal.is_empty() {
+            self.goal.push_str(" / then: ");
+        }
+        self.goal.push_str(&t);
+        self.goal = bounded(&self.goal, 1800);
         Some(self.attach(t, emit))
     }
 
@@ -3759,7 +3761,9 @@ impl Agent {
         let mut deleted_files_this_turn: HashSet<PathBuf> = HashSet::new();
         let mut file_edit_counts: HashMap<String, usize> = HashMap::new();
         let mut last_check_failed = false;
-        let mut consecutive_failures: usize = 0;
+        let mut failed_rounds = 0;
+        let mut research_rounds = 0;
+        let mut research_prompted = false;
         let mut consec_polls: usize = 0;
         let mut last_poll_sigs: Option<BTreeSet<(String, String, String)>> = None;
         let mut adaptive_rounds_left: usize = 0;
@@ -4112,6 +4116,8 @@ impl Agent {
             let mut ledger_updated = false;
             let mut round_had_check_pass = false;
             let mut round_had_edit_ok = false;
+            let mut all_failed = true;
+            let mut research_only = true;
             let mut round_max_edit_cnt: usize = 0;
             let mut osc_notes: Vec<String> = vec![];
             let mut results: Vec<Value> = Vec::with_capacity(calls.len());
@@ -4120,6 +4126,9 @@ impl Agent {
                 let id = c["id"].as_str().unwrap_or("");
                 let name = c["name"].as_str().unwrap_or("");
                 let result = ex.result(id);
+                all_failed &= matches!(result, Some((false, _)));
+                research_only &= matches!(name, "read" | "grep" | "glob" | "symbol" | "search" | "fetch")
+                    && matches!(result, Some((true, _)));
                 let mut events = ex.scripts.remove(id).map(|script| {
                     std::mem::take(&mut script.lock().unwrap_or_else(|e| e.into_inner()).events)
                 }).unwrap_or_default();
@@ -4143,7 +4152,8 @@ impl Agent {
                             passed_check_this_turn = ok;
                             round_had_check_pass = ok;
                             if ok {
-                                consecutive_failures = 0;
+                                file_edit_counts.clear();
+                                oscillation_nudged.clear();
                             }
                             self.ledger.record_summary(command, ok, summary);
                             ledger_updated = true;
@@ -4152,7 +4162,6 @@ impl Agent {
                             if ok {
                                 checkpoint_updated = true;
                                 round_had_edit_ok = true;
-                                consecutive_failures = 0;
                                 if let Some(p) = deleted {
                                     deleted_files_this_turn.insert(tools::normalize_path(&self.tctx.cwd, &p));
                                 }
@@ -4190,7 +4199,6 @@ impl Agent {
                 let res = match result {
                     Some((false, mut out)) => {
                         out += &route;
-                        consecutive_failures += 1;
                         let failure = recovery::classify(name, &out);
                         if let Some(next) = failure.advice(name) {
                             out += &format!("\n[atom: {}: {next}]", failure.label());
@@ -4199,9 +4207,6 @@ impl Agent {
                         *n += 1;
                         if *n >= 3 {
                             out += &format!("\n[atom: this call has now failed {n} times the same way ({}). Stop repeating it: change approach, or tell the user what blocks you.]", failure.label());
-                        }
-                        if consecutive_failures >= 4 && consecutive_failures % 4 == 0 {
-                            out += "\n[atom: 4 consecutive tool calls have failed. Step back — inspect the actual error and surrounding code instead of patching blindly.]";
                         }
                         if pure_poll_round && consec_polls == 2 && idx == last_call_idx {
                             out += "\n[atom: STOP polling subagents/jobs! Background agents and jobs push their results automatically when they finish — even if you end your turn. Either do other productive work right now, or stop calling tools and let them wake you.]";
@@ -4237,6 +4242,14 @@ impl Agent {
             for note in osc_notes {
                 results.push(text(note));
             }
+            // Parallel probes share one decision, not one failed attempt per tool.
+            failed_rounds = if all_failed && !round_had_check_pass && !round_had_edit_ok { failed_rounds + 1 } else { 0 };
+            research_rounds = if research_only { research_rounds + 1 } else { 0 };
+            if research_rounds == 5 && !research_prompted && self.reminder_every > 0 {
+                research_prompted = true;
+                results.push(text("[atom: Reuse the evidence above. If it covers the request, proceed to the deliverable. Otherwise target the specific missing evidence; keep required coverage and verification.]".into()));
+            }
+
             // Adaptive effort recovery restoration (for rounds that ran while escalated).
             if escalated_this_round {
                 let recovered = round_had_check_pass || (!adaptive_reason_edit && round_had_edit_ok);
@@ -4252,24 +4265,16 @@ impl Agent {
             }
             // Adaptive Effort Escalation + Structured Root-Cause Recovery when stuck.
             if self.api.cfg.adaptive_effort() {
-                let stuck_failures = consecutive_failures >= 3;
+                let stuck_failures = failed_rounds >= 3;
                 let stuck_edits = round_max_edit_cnt >= 3 && last_check_failed;
                 if (stuck_failures || stuck_edits) && last_diag_round.is_none_or(|r| rounds >= r + 3) {
                     last_diag_round = Some(rounds);
                     let mut diag = String::from(
-                        "[atom: ROOT-CAUSE RECOVERY — you appear stuck. Stop blind patching and diagnose systematically:\n\
-                         1. Read the exact failing error/stack trace below.\n\
-                         2. Use `symbol(action: \"diagnostics\" | \"references\")` or `bash` `git diff` to verify real types, callers, and changes.\n\
-                         3. Form one concrete hypothesis and test it before making another edit."
+                        "[atom: ROOT-CAUSE RECOVERY: use the latest failure to identify the mistaken assumption. Test one likely cause before retrying. Distinguish tool or environment failures from code defects."
                     );
                     if let Some(err) = &self.ledger.active_error {
                         diag.push_str(&format!("\nLatest failing check error: {err}"));
-                    } else if let Some(last_fail) = self.ledger.last_checks.iter().rev().find(|c| !c.ok) {
-                        diag.push_str(&format!("\nLatest failing check: `{}` — {}", last_fail.command, last_fail.summary));
-                    }
-                    if !self.ledger.modified_files.is_empty() {
-                        let files: Vec<&str> = self.ledger.modified_files.iter().map(String::as_str).collect();
-                        diag.push_str(&format!("\nModified files: {}", files.join(", ")));
+
                     }
                     diag.push(']');
                     results.push(text(diag));
@@ -4951,6 +4956,8 @@ fn plan_micro_prune(msgs: &[Value], cwd: &Path, keep_recent_rounds: usize, keep_
                         (prune_read_output(label, &text_content), c.norm_paths.clone())
                     }
                     "grep" | "glob" => (prune_list_output(name, &text_content), Vec::new()),
+                    // Preserve source context and conclusions, not just the first two lines.
+                    "search" | "fetch" | "task" => (format!("[pruned old {name} output]\n{}", bounded(&text_content, 1600)), Vec::new()),
                     "bash" | "python" => (prune_cmd_output(name, &text_content), Vec::new()),
                     "edit" | "write" | "patch" => (prune_edit_output(name, &text_content), Vec::new()),
                     _ => (prune_generic_output(name, &text_content), Vec::new()),
@@ -5103,6 +5110,15 @@ fn opening(m: &Value) -> String {
 }
 
 const CLIP_SUFFIX: &str = "… [cut; the full text is in the transcript]";
+
+fn bounded(s: &str, bytes: usize) -> String {
+    if s.len() <= bytes {
+        return s.to_owned();
+    }
+    let start = s.floor_char_boundary(bytes / 2);
+    let end = s.ceil_char_boundary(s.len() - bytes / 2);
+    format!("{}\n… [middle omitted; see transcript] …\n{}", &s[..start], &s[end..])
+}
 
 fn clip(s: &str, n: usize) -> String {
     let base = s.strip_suffix(CLIP_SUFFIX).unwrap_or(s);
@@ -5422,6 +5438,7 @@ fn bash_segment_is_verification(seg: &str) -> bool {
 /// blocked, or interrupted commands).
 fn is_verification_cmd(name: &str, input: &Value, out: &str) -> bool {
     if input["background"].as_bool() == Some(true)
+        || (out.starts_with("[still running after ") && out.contains(" as job "))
         || out.contains("moved to the background as job ")
         || out.contains("moved to the background by the user as job ")
         || out.starts_with("[started in the background as job ")
@@ -5994,16 +6011,8 @@ fn summary_message(
     // Every message at least in brief; past the budget, long ones (pastes,
     // logs) go to the transcript before short ones (usually instructions).
     // Preserve trailing corrections in long requests, even across repeated handoffs.
-    let bounded = |s: &str, bytes: usize| {
-        if s.len() <= bytes {
-            return s.to_owned();
-        }
-        let start = s.floor_char_boundary(bytes / 2);
-        let end = s.ceil_char_boundary(s.len() - bytes / 2);
-        format!("{}\n… [middle omitted; see transcript] …\n{}", &s[..start], &s[end..])
-    };
     let budget = (compact_at / 10).min(3000) as usize * 4;
-    let mut fit: Vec<(&String, String)> = said.iter().map(|s| (s, clip(s, 200))).collect();
+    let mut fit: Vec<(&String, String)> = said.iter().map(|s| (s, bounded(s, 200))).collect();
     let size = |f: &[(&String, String)]| f.iter().map(|x| x.1.len()).sum::<usize>();
     let mut omitted = 0;
     while size(&fit) > budget && fit.len() > 2 {
@@ -8347,6 +8356,35 @@ mod tests {
     }
 
     #[test]
+    fn research_checkpoint_is_once_per_turn_and_parallel_misses_do_not_raise_effort() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, bodies) = mock(|n, _| {
+            if n > 7 {
+                return (200, sse(json!({"content":"done"}), "stop"));
+            }
+            let calls: Vec<_> = (0..if n == 1 { 3 } else { 1 }).map(|i| {
+                let (name, args) = if n == 1 { ("read", json!({"path":format!("missing-{i}")})) }
+                    else { ("glob", json!({"pattern":format!("*.test{n}")})) };
+                json!({"index":i,"id":format!("r{n}_{i}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})
+            }).collect();
+            (200, sse(json!({"tool_calls":calls}), "tool_calls"))
+        });
+        cfg.effort = Some("low".into());
+        let mut a = agent(cfg, "research-rounds");
+        a.sub = false;
+        a.turn(format!("Research {} do not edit", "界".repeat(800)), &mut |_| {});
+        assert!(a.goal.ends_with("do not edit"));
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 8);
+        for (i, req) in b.iter().enumerate() {
+            assert_eq!(req["reasoning_effort"], "low");
+            let msgs = req["messages"].to_string();
+            assert!(!msgs.contains("ROOT-CAUSE RECOVERY"));
+            assert_eq!(msgs.matches("Reuse the evidence above").count(), usize::from(i >= 6));
+        }
+    }
+
+    #[test]
     fn adaptive_effort_escalates_on_stuck_and_restores_on_recovery() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (mut cfg, bodies) = mock(|n, _| match n {
@@ -8577,6 +8615,7 @@ mod tests {
         assert!(!is_verification_cmd("bash", &json!({"command": "git status"}), "On branch main"));
         assert!(!is_verification_cmd("bash", &json!({"command": "git -C sub diff && ls -la"}), ""));
         assert!(!is_verification_cmd("bash", &json!({"command": "cargo test", "background": true}), "[started in the background as job 1]"));
+        assert!(!is_verification_cmd("bash", &json!({"command": "cargo test"}), "[still running after 2s as job 3: no output yet, streaming to log]"));
         assert!(!is_verification_cmd("bash", &json!({"command": "cargo test"}), "[still running after 30s, moved to the background as job 1: ...]"));
         assert!(!is_verification_cmd("bash", &json!({"command": "cargo test"}), "[moved to the background by the user as job 2: ...]"));
         assert!(!is_verification_cmd("bash", &json!({"command": "sleep 5"}), "blocked: don't poll with bare `sleep`!"));
