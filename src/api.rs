@@ -1508,6 +1508,7 @@ fn transient_stream_err(e: &str) -> bool {
             || l.contains("rate_limit")
             || l.contains("api_error")
             || l.contains("server_error")
+            || l.contains("upstream stream failed")
             || l.contains("temporarily");
     }
     l.contains("stream ended unexpectedly")
@@ -4281,7 +4282,7 @@ data: {"type":"message_stop"}
                 seen3_c.lock().unwrap().push(body);
                 let (status, ctype, resp_body) = match step {
                     0 => ("400 Bad Request", "application/json", r#"{"error":{"message":"Your organization must be verified to generate reasoning summaries"}}"#),
-                    1 => ("200 OK", "text/event-stream", "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"transient\"}}}\n\n"),
+                    1 => ("200 OK", "text/event-stream", "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream stream failed\"}}}\n\n"),
                     _ => (
                         "200 OK",
                         "text/event-stream",
