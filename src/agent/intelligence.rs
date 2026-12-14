@@ -17,18 +17,37 @@ impl Work {
             .iter().any(|k| q.contains(k)) {
             return Self::Deep;
         }
+        // A short answer-format instruction doesn't increase the difficulty of the question.
+        let question = q.split_once('?').filter(|(_, suffix)| {
+            let suffix = suffix.trim();
+            !suffix.contains('?') && ["answer with ", "reply with ", "respond with "].iter().any(|p| suffix.starts_with(p))
+        }).map_or(q.as_str(), |(question, _)| question);
         if q.len() < 140 && !q.contains(['\n', ';']) && !q.contains(" and ") {
             if ["rename ", "fix typo", "fix a typo", "fix the typo", "change the color", "update css", "format "]
                 .iter().any(|p| q.starts_with(p)) {
                 return Self::Routine;
             }
-            if matches!(q.as_str(), "hi" | "hello" | "thanks" | "thank you") || (q.split_whitespace().count() <= 9
+            if matches!(q.as_str(), "hi" | "hello" | "thanks" | "thank you") || (question.split_whitespace().count() <= 9
                 && ["what is ", "what's ", "what does ", "who is ", "define ", "when was ", "how many "]
                     .iter().any(|p| q.starts_with(p))) {
                 return Self::Question;
             }
         }
         Self::Normal
+    }
+
+    pub(super) fn guidance(self, prompt: &str) -> Option<&'static str> {
+        let q = prompt.to_ascii_lowercase();
+        if self == Self::Deep {
+            return Some("Identify the constraint most likely to break the obvious solution. Test it against evidence before adding complexity. Prefer a counterexample over more speculation.");
+        }
+        if self == Self::Routine || (q.len() < 240 && q.starts_with("fix ")) {
+            if q.contains(".py") {
+                return Some("For a local Python fix use the existing code path. If testing directly, use the python tool with sys.dont_write_bytecode=True, load fresh code via runpy.run_path and put each assert on its own line. No extra files or duplicate runs.");
+            }
+            return Some("Prefer one local change and a focused behavior check. Expand only if evidence shows the fix needs it. No speculative helpers or dependencies.");
+        }
+        None
     }
 
     // Only opt known families in. Never persist an inferred setting, or override the user's choice.
@@ -168,6 +187,14 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn budget_keeps_risk_above_brevity() {
+        assert_eq!(Work::classify("What is the capital of Peru? Answer with one word only."), Work::Question);
+        assert_eq!(Work::classify("Fix intermittent data loss in db.py"), Work::Deep);
+        assert!(Work::Normal.guidance("Fix totals.py").unwrap().contains("runpy"));
+        assert!(Work::Question.guidance("What is Python?").is_none());
+    }
+
     #[test]
     fn route_respects_window_and_difficulty() {
         let mut r = Router {

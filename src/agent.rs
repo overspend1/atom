@@ -2207,6 +2207,11 @@ impl Agent {
                 }
             }
         }
+        if !self.sub && self.reminder_every > 0 {
+            if let Some(hint) = work.guidance(&self.goal) {
+                blocks.push(text(format!("[atom: if consistent with the request: {hint}]")));
+            }
+        }
         self.card(&mut blocks, 1_500);
         self.push("user", blocks);
         // Persist immediately after pushing user prompt so a mid-turn crash never loses it.
@@ -4112,6 +4117,7 @@ impl Agent {
             let mut round_had_edit_ok = false;
             let mut all_failed = true;
             let mut research_only = true;
+            let mut redundant = true;
             let mut round_max_edit_cnt: usize = 0;
             let mut osc_notes: Vec<String> = vec![];
             let mut results: Vec<Value> = Vec::with_capacity(calls.len());
@@ -4120,6 +4126,7 @@ impl Agent {
                 let id = c["id"].as_str().unwrap_or("");
                 let name = c["name"].as_str().unwrap_or("");
                 let result = ex.result(id);
+                redundant &= matches!(&result, Some((true, s)) if s.starts_with("(unchanged ") || s.starts_with("(same as your earlier identical call"));
                 all_failed &= matches!(result, Some((false, _)));
                 research_only &= matches!(name, "read" | "grep" | "glob" | "symbol" | "search" | "fetch")
                     && matches!(result, Some((true, _)));
@@ -4244,7 +4251,7 @@ impl Agent {
             // Parallel probes share one decision, not one failed attempt per tool.
             failed_rounds = if all_failed && !round_had_check_pass && !round_had_edit_ok { failed_rounds + 1 } else { 0 };
             research_rounds = if research_only { research_rounds + 1 } else { 0 };
-            if research_rounds == 5 && !research_prompted && self.reminder_every > 0 {
+            if (research_rounds == 5 || (research_rounds >= 2 && redundant)) && !research_prompted && self.reminder_every > 0 {
                 research_prompted = true;
                 results.push(text("[atom: Reuse the evidence above. If it covers the request, proceed to the deliverable. Otherwise target the specific missing evidence; keep required coverage and verification.]".into()));
             }
@@ -5282,6 +5289,9 @@ fn is_env_assignment(tok: &str) -> bool {
 // A zero shell exit only describes the final command. Don't take an
 // inspection, fallback, or output filter as proof that a check passed.
 fn passing_shell_check(cmd: &str) -> bool {
+    if inline_python_check(cmd) {
+        return true;
+    }
     if cmd.contains("||") || cmd.trim_end().ends_with('&') {
         return false;
     }
@@ -5432,6 +5442,25 @@ fn bash_segment_is_verification(seg: &str) -> bool {
     )
 }
 
+// Only accept a single literal script, not a quoted argument to another program or a masked exit.
+fn inline_python_check(cmd: &str) -> bool {
+    let Some((bin, args)) = cmd.trim().split_once(char::is_whitespace) else { return false };
+    if !matches!(bin, "python" | "python3") {
+        return false;
+    }
+    let args = args.trim_start();
+    let args = args.strip_prefix("-B ").unwrap_or(args).trim_start();
+    let Some(script) = args.strip_prefix("-c ").map(str::trim_start) else { return false };
+    let Some(quote @ ('\'' | '"')) = script.chars().next() else { return false };
+    let Some(code) = script[1..].strip_suffix(quote) else { return false };
+    if code.contains(quote) || code.contains(['$', '`', '\\', '#', '\n', '\r', ':']) || code.contains("exit(") {
+        return false;
+    }
+    code.rsplit(';').map(str::trim).find(|s| !s.is_empty()).is_some_and(|s| {
+        (s.starts_with("assert ") || s.starts_with("assert(")) && !s.contains("'''") && !s.contains("\"\"\"")
+    })
+}
+
 /// Whether a tool invocation constitutes an actual build/test/verification run
 /// (as opposed to read-only inspection, VCS housekeeping, backgrounded/timed-out,
 /// blocked, or interrupted commands).
@@ -5450,7 +5479,7 @@ fn is_verification_cmd(name: &str, input: &Value, out: &str) -> bool {
     match name {
         "bash" => {
             let Some(cmd) = input["command"].as_str() else { return false };
-            split_shell_segments(cmd).into_iter().any(bash_segment_is_verification)
+            inline_python_check(cmd) || split_shell_segments(cmd).into_iter().any(bash_segment_is_verification)
         }
         "python" => {
             let code = input["code"].as_str().unwrap_or("");
@@ -8586,6 +8615,21 @@ mod tests {
         }
         for cmd in ["cd app && cargo test", "env CI=1 npm run test:unit", "python3 -m pytest", "go test ./..."] {
             assert!(Effect::capture("bash", &json!({"command":cmd}), true, "ok").is_some(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn direct_python_assertions_count_but_masked_exits_do_not() {
+        for (command, expected) in [
+            ("python3 -B -c 'from lib import f; assert f(0) == 0'", true),
+            ("python -c \"assert(1 == 1)\"", true),
+            ("python3 -c 'assert False' || true", false),
+            ("python3 -c 'assert False' | cat", false),
+            ("python3 -O -c 'assert False'", false),
+            ("python3 -c 'print(1)'", false),
+        ] {
+            let effect = Effect::capture("bash", &json!({"command":command}), true, "");
+            assert_eq!(matches!(effect, Some(Effect::Check {ok:true, ..})), expected, "{command}");
         }
     }
 
