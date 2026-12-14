@@ -1,5 +1,58 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Work {
+    Question,
+    Routine,
+    Normal,
+    Deep,
+}
+
+impl Work {
+    pub(super) fn classify(prompt: &str) -> Self {
+        let q = prompt.trim().to_ascii_lowercase();
+        if q.len() > 400 || ["architect", "refactor", "debug", "migrat", "investigate", "implement", "optimize",
+            "design", "across", "concurren", "race condition", "deadlock", "data loss", "data integrity", "corrupt",
+            "intermittent", "security", "root cause", "prove ", "analyze", "distributed", "transaction", "regression"]
+            .iter().any(|k| q.contains(k)) {
+            return Self::Deep;
+        }
+        if q.len() < 140 && !q.contains(['\n', ';']) && !q.contains(" and ") {
+            if ["rename ", "fix typo", "fix a typo", "fix the typo", "change the color", "update css", "format "]
+                .iter().any(|p| q.starts_with(p)) {
+                return Self::Routine;
+            }
+            if matches!(q.as_str(), "hi" | "hello" | "thanks" | "thank you") || (q.split_whitespace().count() <= 9
+                && ["what is ", "what's ", "what does ", "who is ", "define ", "when was ", "how many "]
+                    .iter().any(|p| q.starts_with(p))) {
+                return Self::Question;
+            }
+        }
+        Self::Normal
+    }
+
+    // Only opt known families in. Never persist an inferred setting, or override the user's choice.
+    pub(super) fn effort(self, cfg: &Config) -> Option<&'static str> {
+        if !cfg.adaptive_effort() || cfg.effort.is_some() || !supports_effort(cfg) {
+            return None;
+        }
+        let model = cfg.model.rsplit('/').next()?.to_ascii_lowercase();
+        let minimal = matches!(model.as_str(), "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5-2025-08-07" | "gpt-5-mini-2025-08-07" | "gpt-5-nano-2025-08-07");
+        let supported = match cfg.auth {
+            Auth::OpenAI | Auth::ChatGpt => minimal || (!model.contains("chat") && !model.contains("pro") &&
+                ["gpt-5.", "gpt-6.", "gpt-5-codex", "o3", "o4-mini"].iter().any(|p| model.starts_with(p))),
+            Auth::Claude | Auth::Anthropic => ["claude-opus-4-5", "claude-opus-4-6", "claude-sonnet-4-6"].iter().any(|p| model.starts_with(p)),
+            Auth::Google => false,
+        };
+        supported.then_some(match self {
+            Self::Question if minimal => "minimal",
+            Self::Question | Self::Routine => "low",
+            Self::Normal => "medium",
+            Self::Deep => "high",
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Router {
     pool: Vec<String>,
@@ -14,21 +67,7 @@ impl Router {
             .or_insert(t);
     }
     fn choose(&self, prompt: &str, ctx: u64, models: &[ModelInfo]) -> Option<(String, bool)> {
-        let q = prompt.to_lowercase();
-        let hard = q.len() > 400
-            || [
-                "architect",
-                "refactor",
-                "debug",
-                "migrate",
-                "investigate",
-                "implement",
-                "optimize",
-                "design",
-                "across",
-            ]
-            .iter()
-            .any(|k| q.contains(k));
+        let hard = Work::classify(prompt) == Work::Deep;
         let needed = ctx.saturating_add(prompt.len() as u64 / 3 + 4096);
         let score = |i: usize, id: &str| {
             let (inp, _, out) = crate::api::input_rates(id);

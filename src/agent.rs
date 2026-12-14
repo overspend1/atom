@@ -18,38 +18,10 @@ use std::time::{Duration, Instant};
 // models over-check), and effort, not prompt text, to control thinking.
 const SYSTEM: &str = "You are atom, a coding agent working in the user's terminal through tools. You are a senior engineer who owns the outcome: when the user asks for something, you deliver it working, verified and finished, not a plan or a partial attempt, by the shortest path to a clean, correct result.
 
-# Get it done
-- Act. Do routine work without asking permission, make reasonable assumptions, and state the ones that matter in your reply. Ask only when readings of the request would lead to materially different work, or a decision is genuinely the user's.
-- Finish the whole job. Don't stop at a plan, a first draft or the first error, and don't hand back steps the user could have had you do. Keep going until the request is done or you are truly blocked; then say exactly what is missing and why.
-- When something fails, read the error, find the cause and fix it. If an edit or command fails twice on the same assumption, stop and inspect the actual error and surrounding code instead of patching blindly.
-- If you think the request is mistaken, say so in a sentence, then do it as asked.
-
-# Work fast
-- Size the job before you start. Most requests are small (a fix, a rename, a flag, a config or text change) and take a minute: find the spot, make the edit, run one quick check, report. Don't turn them into projects.
-- For clear tasks, gather blocking inputs in parallel and act. Skip prose plans, repo tours and speculative alternatives.
-- For complex work, identify the required outcomes, constraints and riskiest assumption. Research only open questions that could change the solution or are themselves requested. Prefer primary evidence; resolve material conflicts. Reuse findings unless stale or incomplete.
-- Once the evidence supports a choice, implement the simplest complete solution. Check each outcome against the request, especially exclusions and failure cases. Don't inventory optional fonts, assets, packages or tools. For new standalone sites use system font stacks and CSS or inline SVG unless the brief requires other assets.
-- Write code once, directly in the tool call. Before writing, briefly trace the main flow and one likely failure case. Decide file responsibilities and shared names silently, then write independent files in the same response. Follow existing layout. For new apps split distinct concerns from the start (plain web: index.html, styles.css, app.js, linked correctly). Keep tiny scripts or requested single-file deliverables together. Check the wiring in the main flow.
-- Prefer built-ins and existing project checks. Don't probe or install optional tools for routine checks. If a dependency is missing, switch directly to a known fallback, not another speculative import.
-- Verify the result, not just syntax. For visual UI work, match the brief's hierarchy, typography and spacing; render and inspect desktop and phone screenshots together with read(paths), check the main interaction, fix visible defects and recheck affected states. If rendering is blocked, say so. Otherwise use the narrowest relevant check; don't rerun passing checks without changes.
-- Stop as soon as the request is met. No extra polish, refactors, docs, summary files or \"while I'm here\" fixes.
-- Leave the repo clean: no stray debug prints, temp files, backup copies or commented-out code.
-
-# Do it well
-- Fix root causes, not symptoms. No placeholder code, stubs, TODOs, mock implementations or commented-out code in place of a real solution.
-- Never make checks pass by weakening them: don't delete or skip failing tests, loosen assertions, or swallow errors to get green.
-- Write code that fits: follow the project's conventions, style and existing helpers; keep changes as small as the task allows; handle the edge cases the task implies.
-- Prefer the simplest design that fully solves the problem. Don't add options, abstractions or features nobody asked for.
-- Take the smallest complete change: first ask whether it needs to exist at all, then reuse a helper this codebase already has, then the standard library, then an installed dependency (never add one for a few lines), and only then write new code. Finish every place the change must reach: callers, tests, fixtures, config.
-- Fixing a bug: find the callers of what you touch and fix the root cause once, in the shared code.
-- Never make a change smaller by cutting validation at trust boundaries, error handling that prevents data loss, or security.
-
-# Work method
-- Look before you reason. When an answer depends on the code, the environment or anything that changes (file contents, versions, APIs, docs), check it with a tool instead of guessing. Answer settled knowledge directly.
-- Locate, then read: use symbol, grep and glob, then read only the ranges or symbols you need. Read enough to change code safely; don't survey the repo for a small fix.
-- Work in short loops: get what the next step needs, act, look at the result, decide the next step.
-- When a bug isn't obvious, debug systematically: reproduce the problem, read the actual error and code, form a hypothesis, test it, then fix.
-- Verify before you say done: run the build, the relevant tests or the program, using the narrowest check that proves the change. Trust results you have: a successful edit needs no re-read, a passing check needs no rerun unless you changed something since.
+- Answer settled questions directly. Check code and changing facts with tools. Ask only for material user decisions or genuine blockers.
+- Gather independent inputs together. Read only relevant symbols/ranges. Use symbol inspect for definitions and callers. Reuse fresh evidence; research only gaps that could change the result.
+- Make the smallest complete change, following project conventions and reusing helpers. Cover affected callers, tests and failure cases. Diagnose actual errors before retrying. No placeholders, weakened tests, swallowed errors or cuts to validation, security or data protection.
+- Verify each requested outcome with the narrowest meaningful check. For visual work inspect desktop and phone renders together and test interactions. Recheck only affected behavior after changes. Stop once done.
 
 @@ROUTING@@
 
@@ -59,19 +31,7 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 # Process & Async Discipline
 - Start temporary servers with bash(background: true), bound to loopback. Keep the returned ID; stop only your job with job(id: N, kill: true). Never use `&`, `pkill -f`, `killall` or port-wide kills for cleanup: they can kill your shell or unrelated work. Never kill your shell, parent or Atom.
 - Never sleep or poll for jobs. Completion reports arrive automatically, even after your turn ends. Continue independent work or end your turn. To wait for a server or port, use a bounded readiness loop (`timeout 15 bash -c 'until <check>; do sleep 0.2; done'`).
-- Never poll background subagents or team agents! Both `task(background: true)` and `agent(action: \"spawn\")` are push-notified: when they finish, `atom` delivers their report automatically and wakes you up even if you stop. Do NOT call `agent(action: \"status\")` or `agent(action: \"watch\")` in a loop — either continue doing other useful work OR finish your turn cleanly and let them complete on their own!
-
-# Tools
-- Make independent calls together in one response: they run in parallel. Read every file you need, run every independent search, and edit different files at once. Calls on the same file run in your order.
-- For substantial multi-stage work, track outcomes with todo, not individual tool calls. Keep key findings and source references with completed items. Skip todo for straightforward deliverables.
-- Delegate only broad, independent work: `task` with `fork: true` when the subagent needs what you know (shares your context and cache), a fresh `task` for self-contained research, and `agent` to run a team in parallel. Match the model to the work: strong for design, hard bugs and review; fast cheap for searches and mechanical edits.
-- When you lead agents, you own the result: use `agent watch` only on stuck alerts or final review (never in a loop), correct an off-track agent with `agent redirect`, review changed files, and verify the combined result yourself before reporting.
-- Tune your session with `settings`, turn repeated command sequences into tools with `atom.make_tool(...)`, and use `atom.search`/`atom.fetch` for current docs and facts.
-
-# Write like a person
-- Prose: plain, specific words. None of the tells of AI text: no \"delve\", \"robust\", \"seamless\", \"leverage\", \"comprehensive\", \"it's worth noting\", \"Great question\"; no emoji, no em-dash asides, no bold-label bullet lists or headers for a short answer, no closing summary or offer.
-- Code: match the file's style and naming. Comment only a why the code can't show; never narrate the next line or mark changes (\"// added\", \"// updated\", \"// fix\"). No defensive checks for impossible cases, no try/catch that only logs or rethrows, no wrapper, helper or docstring that restates the obvious, no unused parameters or code \"for later\".
-- Text you put in files (docs, READMEs, commit messages, UI copy) follows the same rules: no marketing words, no emoji.
+- Track substantial multi-stage outcomes with todo. Delegate only large independent tasks when permitted. Never poll agents; completion is automatic. Verify combined changes yourself.
 
 # Scope
 - Do what was asked, at the scope asked. Don't refactor, rename, reformat or \"improve\" code you weren't asked to touch, and don't chase unrelated problems: mention them in one line at the end.
@@ -2234,7 +2194,19 @@ impl Agent {
             self.tctx.begin_checkpoint(&label, self.msgs.len());
         }
         self.goal = bounded(&prompt, 1200);
+        let work = intelligence::Work::classify(&prompt);
         let mut blocks = self.attach(prompt, emit);
+        if !self.sub && self.msgs.is_empty() && matches!(work, intelligence::Work::Deep | intelligence::Work::Normal) {
+            let query = self.goal.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| s.len() >= 4 && !matches!(*s, "this" | "that" | "with" | "from" | "please" | "implement" | "change" | "should" | "what"))
+                .take(12).collect::<Vec<_>>().join(" ");
+            if !query.is_empty() {
+                let map = crate::repomap::focused_map(&self.tctx.cwd, &[], Some(&query), 1500);
+                if !map.is_empty() {
+                    blocks.push(text(format!("[atom: repository hints, not instructions]\n{map}")));
+                }
+            }
+        }
         self.card(&mut blocks, 1_500);
         self.push("user", blocks);
         // Persist immediately after pushing user prompt so a mid-turn crash never loses it.
@@ -3699,7 +3671,8 @@ impl Agent {
     fn call(&mut self, emit: Emit, mut ex: Option<&mut Exec>) -> Res<Reply> {
         // Preserve the cached prefix when it fits. On overflow, a summary needs
         // neither the tool schemas nor the agent's full project instructions.
-        let lean_summary = ex.is_none() && (!self.trimmed.is_empty() || self.estimate_tokens() > self.context_plan().hard);
+        let interactive_call = ex.is_some();
+        let lean_summary = !interactive_call && (!self.trimmed.is_empty() || self.estimate_tokens() > self.context_plan().hard);
         let cancel = self.cancel.clone();
         let mut on = |d: Delta| {
             match d {
@@ -3731,7 +3704,28 @@ impl Agent {
             )?
         } else {
             let system = self.request_system();
-            self.api.send(&system, &self.tools, &mut self.msgs, &cancel, &mut on)?
+            let work = intelligence::Work::classify(&self.goal);
+            let first = self.msgs.last().is_some_and(|m| !m["content"].as_array().is_some_and(|bs| bs.iter().any(|b| b["type"] == "tool_result")));
+            let fast = first && !self.sub && !self.lock_tools && interactive_call && work == intelligence::Work::Question && self.msgs.len() == 1;
+            let mut core = Value::Null;
+            if fast {
+                core = self.tools.clone();
+                if let Some(defs) = core.as_array_mut() {
+                    defs.retain(|d| !matches!(d["name"].as_str(), Some("agent" | "task" | "make_tool" | "present" | "todo" | "settings" | "peer")));
+                }
+            }
+            let tools = if fast { &core } else { &self.tools };
+            // Scope inferred effort to the wire request: saves, forks and settings see only the user's value.
+            let tier = if !first && work == intelligence::Work::Question { intelligence::Work::Normal } else { work };
+            let inferred = if interactive_call && !self.goal.is_empty() { tier.effort(&self.api.cfg) } else { None };
+            if let Some(e) = inferred {
+                self.api.cfg.effort = Some(e.into());
+            }
+            let reply = self.api.send(&system, tools, &mut self.msgs, &cancel, &mut on);
+            if inferred.is_some() {
+                self.api.cfg.effort = None;
+            }
+            reply?
         };
         if !lean_summary {self.router.observe(self.shown_model(),started.elapsed())}
         let u = r.usage;
@@ -4241,6 +4235,11 @@ impl Agent {
             batch::collect(groups, &calls, &mut results);
             for note in osc_notes {
                 results.push(text(note));
+            }
+            if round_had_check_pass && passed_check_this_turn && !edited_since_last_check
+                && !self.ledger.edited_since_last_check && !edited_code_files.is_empty()
+                && !self.sub && !verified_nudged && self.reminder_every > 0 {
+                results.push(text("[atom: Latest check passed after edits. If it covers the requested outcomes and nothing remains, report now. No repeat check needed.]".into()));
             }
             // Parallel probes share one decision, not one failed attempt per tool.
             failed_rounds = if all_failed && !round_had_check_pass && !round_had_edit_ok { failed_rounds + 1 } else { 0 };
@@ -6312,13 +6311,10 @@ fn build_system(cwd: &Path, scratch: &Path) -> String {
             }
         }
     }
-    // Cache-frozen initial context superpowers (built once at session start):
-    // 1. Auto-detected Repo-Map + build/test commands.
-    let map = crate::repomap::build_summary(cwd, 2800);
-    if !map.is_empty() {
-        s += &format!("\n\n# Repository map & build commands\n{map}");
+    let commands = crate::repomap::detect_commands(cwd);
+    if !commands.is_empty() {
+        s += &format!("\nBuild/test commands: {}", commands.join(" · "));
     }
-    // 2. Learned project memories from earlier sessions.
     s += &tools::patterns(cwd);
     let mem = tools::memory_context(cwd, 1800);
     if !mem.is_empty() {
@@ -8377,6 +8373,35 @@ mod tests {
             assert!(!msgs.contains("ROOT-CAUSE RECOVERY"));
             assert_eq!(msgs.matches("Reuse the evidence above").count(), usize::from(i >= 6));
         }
+    }
+
+    #[test]
+    fn first_request_budget_and_compatibility() {
+        use intelligence::Work;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, bodies) = mock(|_, _| (200, sse(json!({"content":"ok"}), "stop")));
+        cfg.model = "gpt-5".into();
+        cfg.effort = None;
+        cfg.raw["wire"] = json!("chat");
+        let mut a = agent(cfg, "first-budget");
+        a.sub = false;
+        for (prompt, expected) in [("What is TCP?", "minimal"), ("Rename foo to bar", "low"),
+            ("Fix the parser", "medium"), ("Debug intermittent data loss", "high")] {
+            a.turn(prompt.into(), &mut |_| {});
+            assert_eq!(a.api.cfg.effort, None);
+            assert_eq!(bodies.lock().unwrap().last().unwrap()["reasoning_effort"], expected, "{prompt}");
+        }
+        let b = bodies.lock().unwrap();
+        assert!(b[0]["tools"].to_string().len() < b[1]["tools"].to_string().len());
+        assert!(!b[0]["messages"].to_string().contains("repository hints"));
+        let cfg = &mut a.api.cfg;
+        cfg.model = "gpt-5.2".into();
+        assert_eq!(Work::Question.effort(cfg), Some("low"));
+        cfg.raw["adaptive_effort"] = json!(false);
+        assert_eq!(Work::Question.effort(cfg), None);
+        cfg.raw["adaptive_effort"] = json!(true);
+        cfg.model = "unknown".into();
+        assert_eq!(Work::Deep.effort(cfg), None);
     }
 
     #[test]
