@@ -7,13 +7,13 @@ Atom helps you understand a codebase, make changes, and run tests from your term
 **Linux x64 · macOS Apple silicon**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.2.12/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.2.13/install.sh | sh
 ```
 
 **Windows x64 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/riz3y0/atom/v0.2.12/install.ps1 | iex
+irm https://raw.githubusercontent.com/riz3y0/atom/v0.2.13/install.ps1 | iex
 ```
 
 Both installers put Atom in `~/.local/bin`. If your terminal can’t find `atom`, add that folder to your PATH.

@@ -2243,11 +2243,11 @@ impl Ui {
             let e = menu[sel].clone();
             match k.code {
                 KeyCode::Up if actionable => {
-                    self.sel = sel.saturating_sub(1);
+                    self.sel = sel.checked_sub(1).unwrap_or(menu.len() - 1);
                     return;
                 }
                 KeyCode::Down if actionable => {
-                    self.sel = (sel + 1).min(menu.len() - 1);
+                    self.sel = (sel + 1) % menu.len();
                     return;
                 }
                 KeyCode::Tab if actionable && !e.placeholder => {
