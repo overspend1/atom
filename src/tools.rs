@@ -1500,30 +1500,8 @@ fn is_shell_self_kill_depth(cmd: &str, depth: u8) -> Option<&'static str> {
     let segments = split_shell_segments(cmd);
     let compound = segments.len() > 1;
     for seg in segments {
-        let mut idx = strip_cmd_wrappers(&seg);
         // Also unwrap `timeout [opts] <dur>` so `timeout 5 kill $$` is still caught.
-        while idx < seg.len() {
-            let p = base_cmd_name(&seg[idx]);
-            if p == "timeout" {
-                idx += 1;
-                while idx < seg.len() && seg[idx].starts_with('-') {
-                    if seg[idx] == "--" {
-                        idx += 1;
-                        break;
-                    }
-                    let takes_arg = matches!(seg[idx].as_str(), "-k" | "--kill-after" | "-s" | "--signal");
-                    idx = (idx + if takes_arg { 2 } else { 1 }).min(seg.len());
-                }
-                if idx < seg.len() {
-                    idx += 1; // duration
-                }
-                if idx < seg.len() {
-                    idx += strip_cmd_wrappers(&seg[idx..]);
-                }
-            } else {
-                break;
-            }
-        }
+        let idx = strip_wrappers_and_timeout(&seg);
         if idx >= seg.len() {
             continue;
         }
@@ -1921,6 +1899,28 @@ fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
     segments
 }
 
+fn strip_wrappers_and_timeout(seg: &[String]) -> usize {
+    let mut idx = strip_cmd_wrappers(seg);
+    while idx < seg.len() && base_cmd_name(&seg[idx]) == "timeout" {
+        idx += 1;
+        while idx < seg.len() && seg[idx].starts_with('-') {
+            if seg[idx] == "--" {
+                idx += 1;
+                break;
+            }
+            let takes_arg = matches!(seg[idx].as_str(), "-k" | "--kill-after" | "-s" | "--signal");
+            idx = (idx + if takes_arg { 2 } else { 1 }).min(seg.len());
+        }
+        if idx < seg.len() {
+            idx += 1; // duration
+        }
+        if idx < seg.len() {
+            idx += strip_cmd_wrappers(&seg[idx..]);
+        }
+    }
+    idx
+}
+
 fn strip_cmd_wrappers(tokens: &[String]) -> usize {
     let mut idx = 0;
     while idx < tokens.len() {
@@ -2124,6 +2124,43 @@ fn is_bare_sleep_poll(cmd: &str) -> bool {
     }
     let args = strip_redirections(&first[idx + 1..]);
     parse_sleep_secs(&args).is_some_and(|secs| secs >= 1.0)
+}
+
+/// A shell line that only inspects: every command is a known reader and no
+/// output goes to a file. Command substitution is refused since it can run anything.
+pub fn is_readonly_shell(cmd: &str) -> bool {
+    if ["$(", "`", "<(", ">("].iter().any(|s| cmd.contains(s)) {
+        return false;
+    }
+    let writes = |redir: &str| {
+        let r = redir.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('&');
+        let Some(r) = r.strip_prefix('>') else { return false };
+        let r = r.trim_start_matches(['>', '|']);
+        match r.strip_prefix('&') {
+            Some(fd) => !(fd == "-" || fd.chars().all(|c| c.is_ascii_digit())),
+            None => r != "/dev/null",
+        }
+    };
+    let segs = split_shell_segments(cmd);
+    !segs.is_empty()
+        && segs.iter().all(|seg| {
+            let idx = strip_wrappers_and_timeout(seg);
+            let Some(name) = seg.get(idx) else { return false };
+            let name = base_cmd_name(name);
+            let reader = matches!(
+                name,
+                "tail" | "head" | "grep" | "egrep" | "fgrep" | "rg" | "pgrep" | "pidof" | "ps" | "ls" | "cat" | "echo"
+                    | "printf" | "cut" | "wc" | "stat" | "file" | "test" | "[" | "true" | "sort" | "uniq" | "date"
+                    | "which" | "pwd" | "cd"
+            );
+            let sort_out = name == "sort" && seg[idx + 1..].iter().any(|a| a.starts_with("-o") || a.starts_with("--output"));
+            reader
+                && !sort_out
+                && !seg.iter().enumerate().any(|(k, tok)| {
+                    (is_standalone_redirect(tok) && writes(&format!("{tok}{}", seg.get(k + 1).map_or("", |s| s.as_str()))))
+                        || (is_inline_redirect(tok) && writes(tok))
+                })
+        })
 }
 
 /// Detect `<cmd> & sleep ...` (backgrounding inside bash followed by a blind sleep).
@@ -7277,6 +7314,34 @@ pub fn beta(z: i32) -> i32 {
         assert!(ok && amp_out.contains("avoid `& sleep` in bash"), "{amp_out}");
     }
 
+
+    #[test]
+    fn readonly_shell_accepts_probes_and_refuses_writes() {
+        for ok in [
+            "tail -n 50 /tmp/smc_run.log",
+            "pgrep -af 'runClien[t]' || echo none",
+            "grep -E 'Done|ERROR' /tmp/x.log | tail -5",
+            "cd /srv && ls -la 2>/dev/null; ps aux | grep java",
+            "tail -20 log 2>&1 | head",
+            "timeout 5 cat out.log",
+        ] {
+            assert!(is_readonly_shell(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "cargo test",
+            "tail log > copy.txt",
+            "echo hi >> notes",
+            "cat a 2>err.log",
+            "sort -o out.txt in.txt",
+            "ls && rm -rf build",
+            "echo $(touch x)",
+            "./gradlew runClient &",
+            "ls | xargs rm",
+        ] {
+            assert!(!is_readonly_shell(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn adversarial_shell_guards_and_perl_nudge_regressions() {

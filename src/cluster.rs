@@ -256,9 +256,14 @@ fn handle(srv: &Server, s: TcpStream) -> Res<()> {
     let auth = match verify_headers(srv, &h) {
         Ok(a) => a,
         Err(e) => {
-            // Closing with unread request bytes resets the connection before the client reads this reply.
+            // Closing with unread request bytes resets the connection and can drop this reply, so
+            // send it and end our side first, then briefly discard what the client still sends.
+            // Draining before replying stalled for IO_TIMEOUT when the body never came.
+            let res = reply(&mut w, 401, &json!({"error": e}));
+            let _ = w.shutdown(std::net::Shutdown::Write);
+            let _ = r.get_ref().set_read_timeout(Some(Duration::from_secs(1)));
             let _ = std::io::copy(&mut r.by_ref().take(len.min(MAX_PAIR_BODY) as u64), &mut std::io::sink());
-            return reply(&mut w, 401, &json!({"error": e}));
+            return res;
         }
     };
     if len > MAX_REQ_BODY {
@@ -605,6 +610,7 @@ mod tests {
         // Oversized unauthenticated request is rejected with 401 before allocating body.
         {
             let mut s = TcpStream::connect(&addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let _ = write!(s, "POST /info HTTP/1.1\r\nHost: x\r\nContent-Length: 999999999\r\n\r\n");
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);

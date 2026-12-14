@@ -3,7 +3,7 @@
 set -eu
 
 install_atom() (
-    version=v0.2.16
+    version=v0.2.17
     base="https://github.com/riz3y0/atom/releases/download/$version"
     dir=${ATOM_INSTALL_DIR:-"$HOME/.local/bin"}
     case "$dir" in /*) ;; *) echo "ATOM_INSTALL_DIR must be an absolute path" >&2; exit 1 ;; esac

@@ -3458,6 +3458,7 @@ impl Agent {
     }
 
     fn apply_prune(&mut self, plan: PrunePlan) -> u64 {
+        let est_before = self.estimate_tokens();
         let saved_tokens = plan.saved_tokens();
         if saved_tokens == 0 {
             return 0;
@@ -3560,7 +3561,13 @@ impl Agent {
             }
         }
         self.stats.saved_tokens = self.stats.saved_tokens.saturating_add(saved_tokens);
-        self.stats.ctx = self.estimate_tokens();
+        // The chars/4 estimate can run far below the provider's count (dense
+        // code, newer tokenizers). Taking it raw put ctx back under the
+        // compaction trigger after every prune while the real prompt stayed
+        // over it, so compaction never fired and each round re-pruned.
+        let est_after = self.estimate_tokens();
+        let real_before = self.stats.ctx.max(est_before);
+        self.stats.ctx = (real_before as u128 * est_after as u128 / est_before.max(1) as u128) as u64;
         self.api.reset_thread();
         saved_tokens
     }
@@ -4113,6 +4120,7 @@ impl Agent {
             let mut all_failed = true;
             let mut research_only = true;
             let mut redundant = true;
+            let mut shell_peek = false;
             let mut round_max_edit_cnt: usize = 0;
             let mut osc_notes: Vec<String> = vec![];
             let mut results: Vec<Value> = Vec::with_capacity(calls.len());
@@ -4123,8 +4131,15 @@ impl Agent {
                 let result = ex.result(id);
                 redundant &= matches!(&result, Some((true, s)) if s.starts_with("(unchanged ") || s.starts_with("(same as your earlier identical call"));
                 all_failed &= matches!(result, Some((false, _)));
-                research_only &= matches!(name, "read" | "grep" | "glob" | "symbol" | "search" | "fetch")
-                    && matches!(result, Some((true, _)));
+                // A read-only shell probe is research too, whatever its exit code.
+                let peek = name == "bash"
+                    && c["input"]["background"] != true
+                    && c["input"]["command"].as_str().is_some_and(tools::is_readonly_shell)
+                    && result.is_some();
+                shell_peek |= peek;
+                research_only &= peek
+                    || (matches!(name, "read" | "grep" | "glob" | "symbol" | "search" | "fetch")
+                        && matches!(result, Some((true, _))));
                 let mut events = ex.scripts.remove(id).map(|script| {
                     std::mem::take(&mut script.lock().unwrap_or_else(|e| e.into_inner()).events)
                 }).unwrap_or_default();
@@ -4246,9 +4261,16 @@ impl Agent {
             // Parallel probes share one decision, not one failed attempt per tool.
             failed_rounds = if all_failed && !round_had_check_pass && !round_had_edit_ok { failed_rounds + 1 } else { 0 };
             research_rounds = if research_only { research_rounds + 1 } else { 0 };
-            if (research_rounds == 5 || (research_rounds >= 2 && redundant)) && !research_prompted && self.reminder_every > 0 {
+            // Re-inspecting by hand while a job is still running repeats what
+            // its completion report will deliver anyway.
+            let job_peek = research_only && shell_peek && tools::jobs_running();
+            if (research_rounds == 5 || (research_rounds >= 2 && (redundant || job_peek))) && !research_prompted && self.reminder_every > 0 {
                 research_prompted = true;
-                results.push(text("[atom: Reuse the evidence above. If it covers the request, proceed to the deliverable. Otherwise target the specific missing evidence; keep required coverage and verification.]".into()));
+                results.push(text(if job_peek {
+                    "[atom: A background job is still running; its output and exit status arrive here by themselves when it exits. Don't re-check it by hand: continue other work or end the turn.]"
+                } else {
+                    "[atom: Reuse the evidence above. If it covers the request, proceed to the deliverable. Otherwise target the specific missing evidence; keep required coverage and verification.]"
+                }.into()));
             }
 
             // Adaptive effort recovery restoration (for rounds that ran while escalated).
@@ -8399,6 +8421,30 @@ mod tests {
     }
 
     #[test]
+    fn shell_probes_while_a_job_runs_get_one_wait_note() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| {
+            if n > 4 {
+                return (200, sse(json!({"content":"done"}), "stop"));
+            }
+            let call = if n == 1 {
+                json!({"index":0,"id":"j1","type":"function","function":{"name":"bash","arguments":json!({"command":"sleep 30","background":true}).to_string()}})
+            } else {
+                json!({"index":0,"id":format!("p{n}"),"type":"function","function":{"name":"bash","arguments":json!({"command":format!("tail -n {n} /dev/null")}).to_string()}})
+            };
+            (200, sse(json!({"tool_calls":[call]}), "tool_calls"))
+        });
+        let mut a = agent(cfg, "job-peek");
+        a.sub = false;
+        a.turn("start the server".into(), &mut |_| {});
+        let b = bodies.lock().unwrap();
+        let notes: Vec<usize> = b.iter().map(|r| r["messages"].to_string().matches("A background job is still running").count()).collect();
+        assert_eq!(notes, vec![0, 0, 0, 1, 1], "{notes:?}");
+        drop(b);
+        tools::kill_jobs();
+    }
+
+    #[test]
     fn first_request_budget_and_compatibility() {
         use intelligence::Work;
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -9563,6 +9609,24 @@ mod tests {
         c.record_usage(&Usage { input: 100, cache_write: 10_000, cache_read: 0, output: 50, reasoning: 0, cost: None }, &mut |_| {});
         assert!(!c.resumed_cold, "first API reply must clear resumed_cold");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_the_provider_token_scale_so_compaction_still_fires() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, _) = mock(|_, _| (200, String::new()));
+        let mut a = agent(cfg, "prune-scale");
+        a.msgs.push(json!({"role": "user", "content": [text("go".into())]}));
+        for i in 0..6 {
+            a.msgs.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("ps{i}"), "name": "read", "input": {"path": format!("p{i}.rs")}}]}));
+            a.msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("ps{i}"), "content": "a".repeat(16_000)}]}));
+        }
+        let est = a.estimate_tokens();
+        // The provider counted twice what chars/4 guesses.
+        a.stats.ctx = est * 2;
+        assert!(a.micro_prune(2) > 0);
+        let after = a.estimate_tokens();
+        assert!(a.stats.ctx >= after * 2 - 2 && a.stats.ctx <= after * 2 + 2, "ctx={} est={after}", a.stats.ctx);
     }
 
     #[test]
