@@ -1130,7 +1130,7 @@ fn detect_dangerous_bash(cmd: &str) -> Option<String> {
 }
 
 /// LCS-based unified diff with `context` lines around hunks.
-/// Trims common prefix/suffix first and falls back to a simple hunk when the changed region > 1500 lines.
+/// Trim common edges and use bounded lookahead when the LCS table would be too large.
 pub fn unified_diff(old: &str, new: &str, context: usize) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
@@ -1194,12 +1194,29 @@ pub fn unified_diff(old: &str, new: &str, context: usize) -> String {
             j += 1;
         }
     } else {
-        for &l in a {
-            ops.push(Op::Del(l));
+        // Distant edits can span thousands of unchanged lines. Resync locally
+        // without allocating a quadratic table for the entire span.
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                ops.push(Op::Eq(a[i]));
+                i += 1;
+                j += 1;
+                continue;
+            }
+            let del = a[i..].iter().take(32).position(|s| *s == b[j]);
+            let ins = b[j..].iter().take(32).position(|s| *s == a[i]);
+            if del.unwrap_or(32) <= ins.unwrap_or(32) {
+                ops.push(Op::Del(a[i]));
+                i += 1;
+            }
+            if ins.unwrap_or(32) <= del.unwrap_or(32) {
+                ops.push(Op::Ins(b[j]));
+                j += 1;
+            }
         }
-        for &l in b {
-            ops.push(Op::Ins(l));
-        }
+        ops.extend(a[i..].iter().copied().map(Op::Del));
+        ops.extend(b[j..].iter().copied().map(Op::Ins));
     }
     for &l in &old_lines[old_lines.len() - suf..] {
         ops.push(Op::Eq(l));
@@ -6514,6 +6531,14 @@ print(sorted(v.strip() for v in r.values()))
         let (ok, out) = go("edit", edit, &c);
         assert!(ok, "{out}");
         assert_eq!(fs::read_to_string(c.cwd.join("st.rs")).unwrap(), "// header added elsewhere\nfn a() {}\nfn b() { todo!() }\nfn c() {}\n");
+    }
+
+    #[test]
+    fn distant_edits_keep_unchanged_lines_out_of_diff() {
+        let middle = "unchanged\n".repeat(5_000);
+        let diff = unified_diff(&format!("old\n{middle}end\n"), &format!("new\nadded\n{middle}last\n"), 2);
+        assert!(diff.contains("-old\n+new\n+added") && diff.contains("-end\n+last"));
+        assert_eq!(diff.matches("unchanged").count(), 4);
     }
 
     #[test]

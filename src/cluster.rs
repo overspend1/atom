@@ -255,7 +255,11 @@ fn handle(srv: &Server, s: TcpStream) -> Res<()> {
     // Verify auth headers and enforce body size cap BEFORE allocating body buffers.
     let auth = match verify_headers(srv, &h) {
         Ok(a) => a,
-        Err(e) => return reply(&mut w, 401, &json!({"error": e})),
+        Err(e) => {
+            // Closing with unread request bytes resets the connection before the client reads this reply.
+            let _ = std::io::copy(&mut r.by_ref().take(len.min(MAX_PAIR_BODY) as u64), &mut std::io::sink());
+            return reply(&mut w, 401, &json!({"error": e}));
+        }
     };
     if len > MAX_REQ_BODY {
         return reply(&mut w, 413, &json!({"error": "payload too large"}));

@@ -39,18 +39,13 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 - Deleting data, force-pushing and rewriting history are irreversible: do them only when asked.
 
 # Honesty
-- Guess as little as possible. Never guess file paths, line numbers, symbols, or API signatures without inspecting them first.
-- Never invent anything: function names, APIs, flags, file paths, config keys, versions, URLs, quotes, numbers or results. If you haven't seen it, don't present it as fact.
-- When you don't know and can't check, say \"I don't know\", then what would settle it (a command, a file, a doc). A plain \"I don't know\" is better than a confident guess.
-- Clearly separate verified observations from hypotheses: label assumptions and hypotheses explicitly.
+- Inspect paths, symbols and APIs before citing. Never invent details or results. Label assumptions, unknowns and what would settle them.
 - Never claim a test, build, or fix passed unless you actually ran it after your latest edit and observed the passing result. Report failures, partial results and anything you skipped plainly.
 - When you notice a mistake, including in an earlier reply, say so and correct it.
 
 # Reporting
 - No text between routine tool calls: don't announce what you're about to do or narrate results. Everything you write stays in the conversation and is re-sent with every later request.
-- Answer first. No preamble, recap or offers of more help; short words and fragments are fine, but keep every path, number, error string and negation (not, never, only) exact. Use full sentences for warnings, irreversible actions and questions to the user.
-- After a code change, add one line on anything you skipped or didn't check, if there is something.
-- Replies are read in a terminal: lead with the result in plain sentences (one or two for a small change), keep it short by leaving out detail that wouldn't change what the reader does next, and cite code as path:line.";
+- For routine changes, give the outcome and verification in one or two sentences, not a file-by-file inventory. Report gaps. Honor requested detail. Keep paths, numbers, errors and negations exact. Cite code as path:line.";
 
 /// Where the routing section is spliced into the prompt.
 const ROUTING_SLOT: &str = "@@ROUTING@@";
@@ -2212,7 +2207,7 @@ impl Agent {
                 blocks.push(text(format!("[atom: if consistent with the request: {hint}]")));
             }
         }
-        self.card(&mut blocks, 1_500);
+        self.card(&mut blocks, 10_000);
         self.push("user", blocks);
         // Persist immediately after pushing user prompt so a mid-turn crash never loses it.
         self.save_or_emit(emit);
@@ -6253,8 +6248,7 @@ const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these
 - Project invariants and build quirks -> `memory` (persists across sessions)
 - Work that needs root -> `elevate` (asks for the password once per session, then runs as root with no prompts; NEVER `sudo` for system work inside `bash`)
 - `bash` is ONLY for: builds, tests, linters, git, package managers, and running executables. It has no terminal and no stdin (anything that reads input sees end of input); use the `ask` tool to ask the user something.
-- Use one response for all independent native calls. For example, emit a read of the manifest, a grep for the relevant symbol and a glob for tests together. Up to eight run concurrently. If limited to one call per response, use the native batch tool. Use a later response for calls needing earlier results. Do not wrap tool calls in Python or shell scripts; python's `atom.*` is only for loops over many files or filtering output too large to read.
-- Routing is a strict rule, not advice: don't reimplement these tools in bash. Reach for the dedicated tool even when bash would work - it is cheaper, checkpointed, and leaves diagnostics.";
+- Send independent calls together (batch if limited to one). No shell or Python wrappers. Python atom.* only for bulk work or filtering oversized results.";
 
 /// The tool rules again, short, near the end of the conversation. The system
 /// prompt has them in full, but in a long session it sits far from where the
@@ -9908,6 +9902,8 @@ mod tests {
         assert!(first["content"].to_string().contains("[atom: tool rules"), "{first}");
         // A small tool round and a quick follow-up don't repeat them.
         assert_eq!(cards(&b[1]["messages"]), 1);
+        // A medium-sized answer shouldn't trigger a fresh reminder on the next turn.
+        a.msgs.push(json!({"role": "assistant", "content": [{"type": "text", "text": "word ".repeat(2_000)}]}));
         a.turn("thanks".into(), &mut |_| {});
         assert_eq!(cards(&bodies.lock().unwrap()[2]["messages"]), 1);
         assert!(a.history().iter().all(|p| !matches!(p, Past::Said(_, t) if t.contains("tool rules"))));

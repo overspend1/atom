@@ -105,10 +105,15 @@ pub fn prompt_section(cwd: &Path) -> String {
         return String::new();
     }
     let mut s = String::from(
-        "\n\n# Skills\nSkills hold instructions for specific kinds of work. Use `skill` when requested or when specialized instructions are needed. For a self-contained brief, follow it directly; don't load a skill just because its topic overlaps.",
+        "\n\n# Skills\nLoad `skill` only on request or for needed specialization.",
     );
     for k in list.iter().take(40) {
-        let d: String = k.desc.chars().take(200).collect();
+        let d = if k.desc.chars().count() > 84 {
+            let short: String = k.desc.chars().take(83).collect();
+            format!("{}…", short.rsplit_once(' ').map_or(short.as_str(), |(prefix, _)| prefix))
+        } else {
+            k.desc.clone()
+        };
         s += &format!("\n- {}: {d}", k.name);
     }
     s
