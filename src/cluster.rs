@@ -463,6 +463,8 @@ fn pair_accept(srv: &Server, body: &[u8]) -> Res<Value> {
 
 /// `atom pair <address> <code>`, on the machine that will use the other one.
 pub fn pair(addr: &str, code: &str) -> Res<()> {
+    // Codes are lowercase; phones like to capitalise and space them.
+    let code = &code.trim().to_lowercase().replace([' ', '-'], "");
     let url = if addr.starts_with("http") { addr.trim_end_matches('/').to_string() } else if addr.contains(':') { format!("http://{addr}") } else { format!("http://{addr}:{PORT}") };
     let (k, ours) = keypair()?;
     let me = host_name();

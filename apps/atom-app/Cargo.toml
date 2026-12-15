@@ -25,7 +25,7 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-femtovg"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-skia"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia"] }

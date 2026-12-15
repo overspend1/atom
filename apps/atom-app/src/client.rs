@@ -115,7 +115,8 @@ pub fn normalize(addr: &str) -> String {
 /// Returns the computer's name and the connection.
 pub fn pair(addr: &str, code: &str, me: &str) -> Res<(String, Conn)> {
     let url = normalize(addr);
-    let code = code.trim();
+    // Codes are lowercase; phone keyboards like to capitalise and space them.
+    let code = &code.trim().to_lowercase().replace([' ', '-'], "");
     let rng = SystemRandom::new();
     let k = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng).map_err(|_| "key generation failed")?;
     let ours = k.compute_public_key().map_err(|_| "key generation failed")?.as_ref().to_vec();

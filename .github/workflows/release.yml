@@ -8,7 +8,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.2.18
+        default: v0.3.0
 
 permissions:
   actions: read
@@ -62,11 +62,20 @@ jobs:
             test -s "$file"
             file -b "$file" | grep -E "${kinds[$file]}"
           done
+          # The Atom app: desktop bundles (with the CLI inside), Android APK, unsigned iOS IPA.
+          apps=(Atom-linux-x86_64.tar.gz Atom-linux-arm64.tar.gz Atom-macos-arm64.zip Atom-macos-x86_64.zip
+            Atom-windows-x86_64.zip Atom-android.apk Atom-ios.ipa)
+          for app in "${apps[@]}"; do
+            src=$(find artifacts -name "$app" -type f | head -1)
+            test -s "$src" && cp "$src" "$app"
+            file -b "$app" | grep -E 'gzip compressed|Zip archive|Android package|Java archive'
+          done
+          files+=("${apps[@]}")
           sha256sum "${files[@]}" > SHA256SUMS
           for script in install.sh install.ps1; do
             gh api "repos/$GH_REPO/contents/$script?ref=$SOURCE" -H 'Accept: application/vnd.github.raw+json' > "$script"
             grep -F "${TAG#v}" "$script"
           done
           gh release create "$TAG" --target "$SOURCE" --title "Atom $TAG" \
-            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux). Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
+            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux), and the Atom app for desktop, Android and iOS to run and follow sessions on your computers. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
             "${files[@]}" SHA256SUMS install.sh install.ps1

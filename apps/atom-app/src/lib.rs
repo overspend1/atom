@@ -332,7 +332,9 @@ fn enter_chat(st: &mut State, ui: &AppWindow, sid: String, cwd: String, title: S
     st.cwd = cwd.clone();
     ui.set_project_name(name.into());
     ui.set_project_path(cwd.into());
-    ui.set_chat_title(title.into());
+    if !title.is_empty() || ui.get_page() != "sessions" {
+        ui.set_chat_title(title.into());
+    }
     st.chat = Chat { sid: sid.clone(), ..Default::default() };
     ui.set_items(st.chat.rows.clone().into());
     ui.set_busy(false);
@@ -805,6 +807,7 @@ fn pair(st: &mut State, ui: &AppWindow) {
     let addr = ui.get_pair_addr().trim().to_string();
     let code = ui.get_pair_code().trim().to_string();
     if addr.is_empty() || code.is_empty() {
+        ui.set_pair_error("Enter the address and the code that `atom serve` printed.".into());
         return;
     }
     ui.set_pair_busy(true);
@@ -838,7 +841,7 @@ fn mono_font() -> &'static str {
     } else if cfg!(windows) {
         "Consolas"
     } else if cfg!(target_os = "android") {
-        "monospace"
+        "Droid Sans Mono"
     } else {
         "DejaVu Sans Mono"
     }
@@ -848,6 +851,7 @@ fn mono_font() -> &'static str {
 pub fn build() -> AppWindow {
     let ui = AppWindow::new().expect("can't open a window");
     ui.global::<Theme>().set_mono(mono_font().into());
+    ui.global::<Theme>().set_touch(!DESKTOP);
     ui.set_desktop(DESKTOP);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     let paired = store::load();
@@ -933,10 +937,17 @@ pub fn build() -> AppWindow {
         });
     });
     ui.on_new_chat(|| {
-        with(|st, ui| start_chat(st, ui, String::new()));
+        with(|st, ui| {
+            ui.set_chat_title("".into());
+            start_chat(st, ui, String::new());
+        });
     });
     ui.on_resume(|id| {
-        with(|st, ui| start_chat(st, ui, id.to_string()));
+        with(|st, ui| {
+            let title = ui.get_sessions().iter().find(|s| s.id == id).map(|s| s.title.to_string()).unwrap_or_default();
+            start_chat(st, ui, id.to_string());
+            ui.set_chat_title(title.into());
+        });
     });
     ui.on_send(|t| {
         with(|st, ui| send(st, ui, t.to_string()));

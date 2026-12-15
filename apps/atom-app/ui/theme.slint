@@ -19,6 +19,8 @@ export global Theme {
     out property <color> code-bg: #0e0f13;
     in-out property <string> mono: "monospace";
     in-out property <bool> compact: false;
+    // Phones: the keyboard composes words outside `text`, so placeholders hide on focus.
+    in-out property <bool> touch: false;
     out property <length> radius: 14px;
 }
 

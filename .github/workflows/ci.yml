@@ -121,3 +121,130 @@ jobs:
         with:
           name: atom-freebsd-x86_64
           path: atom-freebsd-x86_64
+
+  # The Atom app (Slint): desktop bundles carry the atom CLI so they work on first start.
+  app-desktop:
+    name: app-${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            name: linux-x86_64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            name: linux-arm64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-${{ matrix.target }}
+          workspaces: |
+            . -> target
+            apps/atom-app -> target
+      - name: Linux libraries for windowing and fonts
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libgl1-mesa-dev
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        working-directory: apps/atom-app
+      - if: matrix.name == 'linux-x86_64'
+        run: cargo test --release --locked
+        working-directory: apps/atom-app
+      - run: echo "FILE=$(apps/atom-app/packaging/package.sh ${{ matrix.name }} ${{ matrix.target }} | tail -1)" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Atom-${{ matrix.name }}
+          path: ${{ env.FILE }}
+
+  app-android:
+    name: app-android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-android
+          workspaces: apps/atom-app -> target
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: cargo install cargo-ndk --locked
+      - name: Build and sign the APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          # Slint's prebuilt Skia needs NDK r30's libc++.
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;30.0.16248370" "platforms;android-36" "build-tools;37.0.0" > /dev/null
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/atom.keystore"
+            export KEYSTORE=$RUNNER_TEMP/atom.keystore
+          fi
+          OUT=$PWD/dist apps/atom-app/android/build-apk.sh
+          mv dist/atom-android.apk Atom-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Atom-android
+          path: Atom-android.apk
+
+  app-ios:
+    name: app-ios
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-ios
+          workspaces: apps/atom-app -> target
+      - name: Build the unsigned IPA
+        run: |
+          (cd apps/atom-app && IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --release --locked --target aarch64-apple-ios --bin atom-app)
+          apps/atom-app/packaging/package-ios.sh aarch64-apple-ios
+      - name: Start it in the simulator
+        continue-on-error: true
+        run: |
+          (cd apps/atom-app && cargo build --release --locked --target aarch64-apple-ios-sim --bin atom-app)
+          app=$(apps/atom-app/packaging/package-ios.sh aarch64-apple-ios-sim | tail -1)
+          dev=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | test("^iPhone"))][0].udid')
+          xcrun simctl boot "$dev" && xcrun simctl bootstatus "$dev" -b
+          xcrun simctl install "$dev" "$app"
+          xcrun simctl launch "$dev" dev.atom.app
+          sleep 15
+          xcrun simctl screenshot "$dev" ios-simulator.png
+          xcrun simctl spawn "$dev" launchctl list | grep -q dev.atom.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Atom-ios
+          path: Atom-ios.ipa
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-simulator-screenshot
+          path: ios-simulator.png
+          if-no-files-found: ignore

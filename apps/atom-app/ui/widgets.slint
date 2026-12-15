@@ -105,10 +105,13 @@ export component Field inherits Rectangle {
                     font-family: root.mono ? Theme.mono : "";
                     vertical-alignment: center;
                     single-line: true;
+                    // Addresses, codes, paths: no capitals, no word composing. A keyboard that
+                    // composes holds text back from `text` until a word ends.
+                    input-method-hints: { capitalization: CapitalizationMode.none, auto-correct: false, auto-complete: false };
                     accepted => { root.accepted(); }
                 }
             }
-            if root.text == "": Text {
+            if root.text == "" && !(Theme.touch && input.has-focus): Text {
                 x: 14px;
                 text: root.placeholder;
                 color: Theme.faint;

@@ -195,6 +195,8 @@ atom pair 100.101.102.103 k7mq2xhp
 
 The model then has a `peer` tool: `run` runs any of its tools there (`bash`, `read`, `edit`, `python`, …), `ask` messages the model on that machine, which works there and replies (the conversation continues across asks), and `info` shows its OS, folder, shell and model. `run` and `ask` ask for approval unless auto-accept is on.
 
+The [Atom app](app.md) pairs the same way and uses the same port: on a phone, run `atom serve` and enter the address and code in the app. `atom serve --local` is what the desktop app starts for this computer: it listens on 127.0.0.1 only, with a key it hands to the app.
+
 A paired machine has full access to the serving one: commands, files and its model. Pair only machines you control. Pairing is an X25519 key exchange authenticated by the code (valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request is signed with the shared secret, expires after 60 seconds and is never accepted twice. Requests are signed, not encrypted: on Tailscale the connection is encrypted, on a plain LAN anyone on the network can read the traffic. `atom serve` never listens on every interface by itself.
 
 ## Sessions
@@ -288,6 +290,7 @@ The code is in `src/`:
 | `team.rs` | agent teams, messages, votes |
 | `mcp.rs` | MCP client |
 | `cluster.rs` | pairing machines, the `peer` tool |
+| `app.rs` | the Atom app's `/app` protocol and session workers (the app itself is in `apps/atom-app`) |
 | `plugins.rs` | plugin management, validation and session registry |
 | `providers.rs` | provider discovery |
 | `config.rs` | config and login |

@@ -125,6 +125,7 @@ component EmptyHint inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Atom";
+    icon: @image-url("../packaging/icon-256.png");
     background: Theme.bg;
     preferred-width: 1080px;
     preferred-height: 760px;
@@ -208,6 +209,25 @@ export component AppWindow inherits Window {
     property <length> inset-top: self.safe-area-insets.top;
     property <length> inset-bottom: max(self.safe-area-insets.bottom, self.virtual-keyboard-size.height);
 
+    // Android's Back button and Escape on desktop go back a page.
+    changed page => {
+        if root.page != "chat" || !root.desktop { fs.focus(); }
+    }
+    init => { fs.focus(); }
+    fs := FocusScope {
+    key-pressed(e) => {
+        if e.text == Key.Back || e.text == Key.Escape {
+            if root.model-menu {
+                root.model-menu = false;
+                return accept;
+            }
+            if root.page != "computers" {
+                root.back();
+                return accept;
+            }
+        }
+        reject
+    }
     VerticalLayout {
         padding-top: root.inset-top;
         padding-bottom: root.inset-bottom;
@@ -303,7 +323,8 @@ export component AppWindow inherits Window {
                 }
                 Btn {
                     text: root.pair-busy ? "Pairing…" : "Pair";
-                    enabled: !root.pair-busy && root.pair-addr != "" && root.pair-code != "";
+                    // Not tied to the fields: a phone keyboard may still hold the text it is composing.
+                    enabled: !root.pair-busy;
                     clicked => { root.do-pair(); }
                 }
                 Text {
@@ -612,6 +633,7 @@ export component AppWindow inherits Window {
         }
     }
 
+    }
     if root.loading && root.page != "chat": Rectangle {
         x: (parent.width - self.width) / 2;
         y: parent.height - self.height - 24px - root.inset-bottom;

@@ -1440,7 +1440,9 @@ impl Agent {
             pending_model: None,
             ledger: VerifiedLedger::default(),
             adaptive_saved: None,
-            lock_tools: false,
+            // A fork sends the parent's tool list byte for byte (same cache); a later
+            // change to MCP, plugins or peers mustn't swap it for the subagent list.
+            lock_tools: fork.is_some(),
             cli_no_lsp: false,
             cli_slim: false,
             context_mode,

@@ -317,22 +317,24 @@ export component Composer inherits Rectangle {
                 content-height: max(self.height, input.preferred-height);
                 input := TextInput {
                     width: parent.width;
-                    y: max(0px, (parent.height - self.preferred-height) / 2);
                     height: max(self.preferred-height, parent.height);
                     text <=> root.text;
                     single-line: false;
                     wrap: word-wrap;
+                    // Without suggestions, phone keyboards commit every key: the send button
+                    // never misses a word still being composed.
+                    input-method-hints: { capitalization: CapitalizationMode.sentences, auto-correct: false, auto-complete: false };
                     color: Theme.text;
                     font-size: 16px;
                     vertical-alignment: center;
                     enabled: root.enabled;
                 }
             }
-            if root.text == "": Text {
+            if root.text == "" && !(Theme.touch && input.has-focus): Text {
                 x: 0;
                 width: parent.width;
                 horizontal-alignment: left;
-                text: root.busy ? "Add to the conversation…" : "Ask Atom to do something…";
+                text: root.busy ? "Queue a follow-up…" : "Ask Atom to do something…";
                 color: Theme.faint;
                 font-size: 16px;
                 vertical-alignment: center;

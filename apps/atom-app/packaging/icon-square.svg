@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+  <radialGradient id="field"><stop stop-color="#9586c5" stop-opacity=".35"/><stop offset="1" stop-color="#15161b" stop-opacity="0"/></radialGradient>
+  <linearGradient id="orbit"><stop stop-color="#ae98e4"/><stop offset=".5" stop-color="#f8f2ff"/><stop offset="1" stop-color="#91d8cc"/></linearGradient>
+  <g id="ring" stroke="url(#orbit)" fill="none">
+    <ellipse rx="198" ry="57" stroke-width="11"/>
+    <circle cx="198" cy="0" r="13" stroke="#18181c" fill="#ace0d7" stroke-width="5"/>
+  </g>
+</defs>
+<rect width="1024" height="1024" fill="#141519"/>
+<circle cx="512" cy="512" r="440" fill="url(#field)"/>
+<g transform="translate(512 512) rotate(-13) scale(1.75)">
+  <use xlink:href="#ring"/><use xlink:href="#ring" transform="rotate(60)"/><use xlink:href="#ring" transform="rotate(120)"/>
+  <circle r="30" fill="#201d2d" stroke="#cebbef" stroke-width="4"/><circle r="19" fill="#f3edff"/>
+</g>
+</svg>

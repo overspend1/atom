@@ -43,6 +43,9 @@ pub fn start() -> Res<Conn> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| ".".into());
     let mut c = Command::new(&atom);
     c.args(["serve", "--local"]).current_dir(home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(path) = login_path() {
+        c.env("PATH", path);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -78,4 +81,43 @@ pub fn stop() {
         let _ = c.kill();
         let _ = c.wait();
     }
+}
+
+/// Started from Finder or an app menu, the app gets a bare PATH (/usr/bin:/bin…), so
+/// atom's commands wouldn't find cargo, node or brew. Ask the login shell for the PATH
+/// a terminal would have. Not needed when started from a terminal.
+#[cfg(unix)]
+fn login_path() -> Option<String> {
+    if std::env::var_os("TERM").is_some() {
+        return None;
+    }
+    let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/sh".into());
+    let mut child = Command::new(shell)
+        .args(["-l", "-c", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // A slow or interactive profile mustn't hold up the app.
+    let t = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t.elapsed() < std::time::Duration::from_secs(3) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    let out = out.trim().to_string();
+    (out.contains('/') && !out.contains('\n')).then_some(out)
+}
+
+#[cfg(not(unix))]
+fn login_path() -> Option<String> {
+    None
 }
