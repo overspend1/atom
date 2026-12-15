@@ -14,6 +14,7 @@ impl Client {
             client: self.clone(),
             builder: http::Request::builder().method(method).uri(url),
             timeout: None,
+            headers_within: None,
         }
     }
     pub fn get(&self, url: &str) -> Request {
@@ -30,6 +31,7 @@ pub struct Request {
     client: Client,
     builder: http::request::Builder,
     timeout: Option<Duration>,
+    headers_within: Option<Duration>,
 }
 impl Request {
     pub fn set(mut self, key: &str, value: &str) -> Self {
@@ -43,6 +45,11 @@ impl Request {
         self.timeout = Some(d);
         self
     }
+    /// Give up when no response headers arrived within `d` (the body may take longer).
+    pub fn headers_within(mut self, d: Duration) -> Self {
+        self.headers_within = Some(d);
+        self
+    }
     pub fn call(self) -> Result<Response, Error> {
         self.execute(())
     }
@@ -52,9 +59,18 @@ impl Request {
     fn execute(self, body: impl ureq::AsSendBody) -> Result<Response, Error> {
         let req = self.builder.body(body).map_err(ureq::Error::Http)?;
         let agent = &self.client.0;
-        let req = match self.timeout {
-            Some(d) => agent.configure_request(req).timeout_global(Some(d)).build(),
-            None => req,
+        let req = match (self.timeout, self.headers_within) {
+            (None, None) => req,
+            (global, headers) => {
+                let mut c = agent.configure_request(req);
+                if global.is_some() {
+                    c = c.timeout_global(global);
+                }
+                if headers.is_some() {
+                    c = c.timeout_recv_response(headers);
+                }
+                c.build()
+            }
         };
         let r = Response(agent.run(req)?);
         if r.status() >= 400 {
@@ -111,5 +127,24 @@ impl std::fmt::Display for Error {
             Self::Transport(e) => write!(f, "{e}"),
             Self::Status(code, _) => write!(f, "HTTP {code}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn silent_server_times_out_waiting_for_headers() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        // Accepts and reads, never answers: a dead pooled connection looks like this.
+        std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            drop(s);
+        });
+        let t = std::time::Instant::now();
+        let r = crate::api::shared_http().post(&url).headers_within(std::time::Duration::from_millis(300)).send_string("{}");
+        assert!(matches!(r, Err(super::Error::Transport(ureq::Error::Timeout(_)))), "{r:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 }

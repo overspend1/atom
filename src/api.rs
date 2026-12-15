@@ -1297,9 +1297,12 @@ pub fn shared_http() -> crate::http::Client {
             .proxy(None)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(30)))
+            // Reasoning models can stream nothing for minutes mid-response: keep reads long.
             .timeout_per_read(Some(Duration::from_secs(600)))
-            // Tool runs can outlast ureq's 15s default. Probe on reuse instead of aging out.
-            .max_idle_age(Duration::MAX)
+            // Tool runs outlast ureq's 15 s default, so keep connections longer, but not
+            // forever: after sleep or a Wi-Fi change a pooled socket can be dead without a
+            // FIN, pass the reuse probe, and swallow the request until the read timeout.
+            .max_idle_age(Duration::from_secs(90))
             .max_idle_connections_per_host(8)
             .build())
     })
@@ -1652,7 +1655,12 @@ fn post(
 ) -> Res<crate::http::Response> {
     let mut cap_ms: u64 = 1_000;
     for attempt in 0.. {
-        let mut req = http.post(url).set("content-type", "application/json");
+        // Every model request here streams, and providers send the headers as soon as they
+        // accept it (generation, reasoning included, happens in the body), so silence this
+        // long means a dead connection: retry on a fresh one instead of waiting the 10-minute
+        // read timeout. Generous for local servers that load the model before answering;
+        // the retry finds it loaded.
+        let mut req = http.post(url).headers_within(Duration::from_secs(180)).set("content-type", "application/json");
         for (k, v) in headers {
             req = req.set(k, v);
         }
