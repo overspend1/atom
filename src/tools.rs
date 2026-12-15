@@ -2913,9 +2913,54 @@ fn no_prompts(c: &mut Command) {
     }
 }
 
+#[cfg(windows)]
+mod win32 {
+    pub type Handle = *mut core::ffi::c_void;
+    pub const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32]; // input, output, error
+    pub const HANDLE_FLAG_INHERIT: u32 = 1;
+    pub const FILE_TYPE_PIPE: u32 = 3;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetStdHandle(n: u32) -> Handle;
+        pub fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+        pub fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
+        pub fn GetFileType(h: Handle) -> u32;
+    }
+    pub fn std_handle(n: u32) -> Option<Handle> {
+        // SAFETY: GetStdHandle only reads the process's handle table.
+        let h = unsafe { GetStdHandle(n) };
+        (!h.is_null() && h as isize != -1).then_some(h)
+    }
+}
+
+/// Windows: when atom was started with pipes (`atom -p` from a script, `atom race`)
+/// its std handles are inheritable, and Rust spawns with bInheritHandles, so every
+/// long-lived grandchild (MSBuild nodes, servers) would hold the caller's pipe open
+/// and the caller never sees EOF. Stdio::inherit still works: std duplicates the
+/// handle as inheritable for that one child.
+#[cfg(windows)]
+pub fn no_inherit_std_handles() {
+    for n in win32::STD_HANDLES {
+        if let Some(h) = win32::std_handle(n) {
+            // SAFETY: a valid handle from GetStdHandle; failure (old console handles) is harmless.
+            unsafe { win32::SetHandleInformation(h, win32::HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
+/// Windows: whether stdin is a pipe rather than a console, as in Git Bash's mintty
+/// without ConPTY: the TUI would draw but never get a key.
+#[cfg(windows)]
+pub fn stdin_is_pipe_not_console() -> bool {
+    let Some(h) = win32::std_handle(win32::STD_HANDLES[0]) else { return false };
+    let mut mode = 0u32;
+    // SAFETY: a valid handle and a valid out pointer.
+    unsafe { win32::GetConsoleMode(h, &mut mode) == 0 && win32::GetFileType(h) == win32::FILE_TYPE_PIPE }
+}
+
 /// Own session with no terminal (Windows: own process group, no console
 /// window), so nothing can grab atom's screen or block on it.
-fn detach(c: &mut Command) {
+pub(crate) fn detach(c: &mut Command) {
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -2934,7 +2979,7 @@ fn detach(c: &mut Command) {
 }
 
 /// Kill a process and everything it started.
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     let pid = pid.to_string();
     if cfg!(windows) {
         let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).stdout(Stdio::null()).stderr(Stdio::null()).status();

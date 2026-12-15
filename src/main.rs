@@ -267,6 +267,8 @@ fn set_raw_flag(cfg: &mut config::Config, key: &str, val: serde_json::Value) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    tools::no_inherit_std_handles();
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("background" | "attach" | "__host")) {
         return check(background::run(&args));

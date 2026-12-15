@@ -1,17 +1,70 @@
 use crate::{Res, config, tools};
 use std::{
     fs,
+    io::Read,
     path::Path,
-    process::{Command, Stdio},
-    time::Instant,
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
-fn git(dir: &Path, args: &[&str]) -> Res<Vec<u8>> {
-    let o = Command::new("git")
-        .current_dir(dir)
-        .args(args)
+const GIT_LIMIT: Duration = Duration::from_secs(300);
+const WORKER_LIMIT: Duration = Duration::from_secs(90 * 60);
+const BENCH_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// Run `cmd` (stdin closed) for at most `limit`, then kill it and all it started.
+/// Unlike `.output()`, reading stops shortly after the process exits: a grandchild
+/// that keeps the pipe open (MSBuild nodes, dev servers) can't hang the race.
+fn run_limited(mut cmd: Command, limit: Duration) -> Res<Output> {
+    tools::detach(&mut cmd);
+    let mut child = cmd
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| e.to_string())?;
+    let collect = |r: Option<Box<dyn Read + Send>>| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let b = buf.clone();
+        let h = thread::spawn(move || {
+            let Some(mut r) = r else { return };
+            let mut chunk = [0u8; 8192];
+            while let Ok(n @ 1..) = r.read(&mut chunk) {
+                b.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        (buf, h)
+    };
+    let (out, out_h) = collect(child.stdout.take().map(|r| Box::new(r) as _));
+    let (err, err_h) = collect(child.stderr.take().map(|r| Box::new(r) as _));
+    let deadline = Instant::now() + limit;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            tools::kill_tree(child.id());
+            let _ = child.kill();
+            break child.wait().map_err(|e| e.to_string())?;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let grace = Instant::now() + Duration::from_secs(2);
+    while !(out_h.is_finished() && err_h.is_finished()) && Instant::now() < grace {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut stderr = std::mem::take(&mut *err.lock().unwrap());
+    if timed_out {
+        stderr.extend_from_slice(format!("\n[atom race: killed after {} min]\n", limit.as_secs() / 60).as_bytes());
+    }
+    let stdout = std::mem::take(&mut *out.lock().unwrap());
+    Ok(Output { status, stdout, stderr })
+}
+fn git(dir: &Path, args: &[&str]) -> Res<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args(args);
+    let o = run_limited(cmd, GIT_LIMIT)?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).into_owned());
     }
@@ -110,12 +163,10 @@ pub fn run(args: &[String]) -> Res<String> {
             let task =
                 format!("{task}\n{strategy} Work only in this worktree. Leave edits uncommitted.");
             let exe = exe.clone();
-            std::thread::spawn(move || {
-                Command::new(exe)
-                    .current_dir(tree)
-                    .args(["--no-plugins", "-p", &task])
-                    .stdin(Stdio::null())
-                    .output()
+            thread::spawn(move || {
+                let mut cmd = Command::new(exe);
+                cmd.current_dir(tree).args(["--no-plugins", "-p", &task]);
+                run_limited(cmd, WORKER_LIMIT)
             })
         })
         .collect();
@@ -145,13 +196,9 @@ pub fn run(args: &[String]) -> Res<String> {
         }
         let (shell, flags, _) = tools::shell();
         let now = Instant::now();
-        let test = Command::new(shell)
-            .args(flags)
-            .arg(bench)
-            .current_dir(&tree)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(shell);
+        cmd.args(flags).arg(bench).current_dir(&tree);
+        let test = run_limited(cmd, BENCH_LIMIT)?;
         let elapsed = now.elapsed();
         let unchanged = patch(&tree, base.trim())? == diff;
         write(
@@ -180,6 +227,21 @@ pub fn run(args: &[String]) -> Res<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn run_limited_ignores_pipe_holding_grandchildren_and_times_out() {
+        let t = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hi; sleep 30 &"]);
+        let o = run_limited(cmd, Duration::from_secs(60)).unwrap();
+        assert!(o.status.success() && o.stdout == b"hi\n");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let o = run_limited(cmd, Duration::from_millis(300)).unwrap();
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("killed after"));
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
     #[test]
     fn patch_includes_new_files() {
         let d = std::env::temp_dir().join(format!("atom-race-test-{}", std::process::id()));
