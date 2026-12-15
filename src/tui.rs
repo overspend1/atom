@@ -574,7 +574,10 @@ enum Msg {
     /// A prompt rewrite for the draft it was asked for.
     Enhanced(String, Res<String>),
     FilesLoaded(Vec<String>),
+    SessionsLoaded(Vec<crate::agent::SessionInfo>),
     DiscoveryDone,
+    /// The terminal stopped delivering input for good.
+    InputLost,
 }
 
 pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
@@ -634,8 +637,12 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     // Off the agent thread: a prompt sent right away never waits on it.
     // The request also opens the shared connection pool.
     ui.discover(false);
+    ui.ensure_sessions();
+    let mut redraw = true;
     loop {
-        ui.draw();
+        if redraw {
+            ui.draw();
+        }
         let m = match ui.wake() {
             Some(d) => match rx.recv_timeout(d) {
                 Ok(m) => Some(m),
@@ -647,10 +654,15 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
                 Err(_) => break,
             },
         };
+        // A whole frame is built per wake-up; events that change nothing on
+        // screen (key releases, focus, mouse motion: constant on Windows) skip it.
+        redraw = m.is_none();
         if let Some(m) = m {
+            redraw |= !inert(&m);
             ui.handle(m);
         }
         while let Ok(m) = rx.try_recv() {
+            redraw |= !inert(&m);
             ui.handle(m);
         }
         if ui.quit {
@@ -665,6 +677,15 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     crate::team::shutdown();
     println!("atom: session saved · resume with `atom -c`");
     Ok(())
+}
+
+fn inert(m: &Msg) -> bool {
+    match m {
+        Msg::Term(Event::Key(k)) => k.kind == KeyEventKind::Release,
+        Msg::Term(Event::FocusGained | Event::FocusLost) => true,
+        Msg::Term(Event::Mouse(e)) => matches!(e.kind, MouseEventKind::Moved),
+        _ => false,
+    }
 }
 
 pub(crate) fn enter() -> Res<()> {
@@ -741,6 +762,7 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
 /// Reads terminal events; `paused` hands stdin to a cooked-mode prompt, with `ack` handshake.
 fn spawn_input(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>, ack: Arc<AtomicBool>) {
     thread::spawn(move || {
+        let mut errors = 0u32;
         loop {
             if paused.load(Relaxed) {
                 ack.store(true, Relaxed);
@@ -756,18 +778,80 @@ fn spawn_input(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>, ack: Arc<AtomicBo
                     }
                     match event::read() {
                         Ok(e) => {
-                            if tx.send(Msg::Term(e)).is_err() {
+                            errors = 0;
+                            #[cfg(windows)]
+                            let events = coalesce_paste(e);
+                            #[cfg(not(windows))]
+                            let events = [e];
+                            if events.into_iter().any(|e| tx.send(Msg::Term(e)).is_err()) {
                                 break;
                             }
                         }
-                        Err(_) => break,
+                        Err(_) if input_failed(&mut errors) => break,
+                        Err(_) => {}
                     }
                 }
-                Ok(false) => {}
-                Err(_) => break,
+                Ok(false) => errors = 0,
+                Err(_) if input_failed(&mut errors) => break,
+                Err(_) => {}
             }
         }
+        // Input is gone for good: quit rather than sit there unable to read a key.
+        let _ = tx.send(Msg::InputLost);
     });
+}
+
+/// A console read can fail transiently (Windows reports odd errors while the
+/// window is being resized or focus moves); retry for a while instead of
+/// silently ending input, which left atom drawing but deaf to every key.
+fn input_failed(errors: &mut u32) -> bool {
+    *errors += 1;
+    thread::sleep(Duration::from_millis(50));
+    *errors > 100
+}
+
+/// The Windows console has no bracketed paste: a paste arrives as one key
+/// press per character, so every newline submitted a prompt, `y` could answer
+/// an approval, and big pastes redrew once per character. Keys queued back to
+/// back within a few milliseconds are a paste, not typing: send them as one.
+#[cfg(windows)]
+fn coalesce_paste(first: Event) -> Vec<Event> {
+    fn text_of(e: &Event) -> Option<char> {
+        let Event::Key(k) = e else { return None };
+        if k.kind == KeyEventKind::Release {
+            return None;
+        }
+        let (ctrl, alt) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT));
+        match k.code {
+            // Ctrl+Alt is AltGr on Windows layouts.
+            KeyCode::Char(c) if !ctrl || alt => Some(c),
+            KeyCode::Enter if !ctrl && !alt => Some('\n'),
+            KeyCode::Tab if !ctrl && !alt => Some('\t'),
+            _ => None,
+        }
+    }
+    let Some(c) = text_of(&first) else { return vec![first] };
+    let (mut text, mut keys, mut after) = (String::from(c), vec![first], None);
+    while event::poll(Duration::from_millis(3)).unwrap_or(false) {
+        let Ok(e) = event::read() else { break };
+        if matches!(&e, Event::Key(k) if k.kind == KeyEventKind::Release) {
+            continue;
+        }
+        match text_of(&e) {
+            Some(c) => {
+                text.push(c);
+                keys.push(e);
+            }
+            None => {
+                after = Some(e);
+                break;
+            }
+        }
+    }
+    let lines = text.contains('\n') && text.trim_end_matches('\n').len() > 0;
+    let mut out = if keys.len() >= 4 || (keys.len() >= 2 && lines) { vec![Event::Paste(text)] } else { keys };
+    out.extend(after);
+    out
 }
 
 struct Opts {
@@ -1092,6 +1176,9 @@ struct Ui {
     files: Vec<String>,
     files_loaded_at: Option<Instant>,
     files_loading: bool,
+    /// Listing sessions reads many files (other tools' histories too): never on this thread.
+    sessions_loading: bool,
+    sessions_at: Option<Instant>,
     ctrl_c_at: Option<Instant>,
     /// Welcome screen 3D atom & orbital ignition entrance timer (reset on /clear).
     boot_at: Instant,
@@ -1196,6 +1283,8 @@ impl Ui {
             files: vec![],
             files_loaded_at: None,
             files_loading: false,
+            sessions_loading: false,
+            sessions_at: None,
             ctrl_c_at: None,
             boot_at: Instant::now(),
             toast: None,
@@ -1317,6 +1406,22 @@ impl Ui {
         if let Some(cfg) = self.cfg.clone() {
             thread::spawn(move || crate::api::Api::new(cfg).warm());
         }
+    }
+
+    fn ensure_sessions(&mut self) {
+        if self.sessions_loading || self.sessions_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let Some(tx) = self.tx.clone() else {
+            self.sessions = crate::agent::list_sessions(&cwd);
+            self.sessions_at = Some(Instant::now());
+            return;
+        };
+        self.sessions_loading = true;
+        thread::spawn(move || {
+            let _ = tx.send(Msg::SessionsLoaded(crate::agent::list_sessions(&cwd)));
+        });
     }
 
     fn ensure_files(&mut self) {
@@ -1565,7 +1670,9 @@ impl Ui {
         if self.workspace.as_ref().is_some_and(|p| !p.is_empty()) {consider(Duration::from_millis(750));}
         // ~60 fps while ANY item is revealing or a popup menu is sliding open.
         if self.panel.is_none() && !self.reduced_motion && (self.items.iter().any(Item::revealing) || self.menu_open_at.is_some()) {
-            return Some(Duration::from_millis(16));
+            // The Windows console parses output far slower than Unix terminals:
+            // 60 full frames a second while text streams starved key handling.
+            return Some(Duration::from_millis(if cfg!(windows) { 33 } else { 16 }));
         }
         // ~25 fps on the welcome screen (real-time 3D ASCII atom!) or during brief 350ms tool completion flash.
         if self.panel.is_none() && !self.reduced_motion && ((self.items.is_empty() && self.boot_at.elapsed().as_secs() < 5) || self.items.iter().any(Item::animating)) {
@@ -1676,6 +1783,7 @@ impl Ui {
         match m {
             Msg::Preview(at, result, reply) => self.finish_preview(at, result, reply),
             Msg::Ev(e) => self.on_ev(e),
+            Msg::InputLost => self.quit = true,
             Msg::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => self.on_key(k),
             Msg::Term(Event::Paste(s)) if self.panel.is_some() => {
                 if let Some(Panel::History { query, selected } | Panel::Palette{query,selected,..}) = &mut self.panel {
@@ -1789,6 +1897,14 @@ impl Ui {
             }
             Msg::ImagePasted(Err(e)) => self.note(e),
             Msg::Enhanced(draft, res) => self.enhanced(draft, res),
+            Msg::SessionsLoaded(list) => {
+                self.sessions_loading = false;
+                self.sessions_at = Some(Instant::now());
+                self.sessions = list;
+                if self.sessions.is_empty() && self.input.iter().collect::<String>() == "/resume " {
+                    self.note("no saved sessions in this directory yet");
+                }
+            }
             Msg::FilesLoaded(list) => {
                 self.files = list;
                 self.files_loaded_at = Some(Instant::now());
@@ -2620,8 +2736,8 @@ impl Ui {
 
     fn on_input_changed(&mut self) {
         let s: String = self.input.iter().collect();
-        if s == "/resume " || (s.starts_with("/resume ") && self.sessions.is_empty()) {
-            self.sessions = crate::agent::list_sessions(&std::env::current_dir().unwrap_or_default());
+        if s.starts_with("/resume ") {
+            self.ensure_sessions();
         }
         if s.starts_with("/model ") && self.models.is_empty() && !self.models_asked && !self.models_loading {
             self.models_asked = true;
@@ -2636,7 +2752,7 @@ impl Ui {
         self.cur = self.input.len();
         self.reset_menu_sel();
         self.on_input_changed();
-        if s == "/resume " && self.sessions.is_empty() {
+        if s == "/resume " && self.sessions.is_empty() && !self.sessions_loading {
             self.note("no saved sessions in this directory yet");
         }
     }
@@ -4398,18 +4514,22 @@ fn copy_to_clipboard(text: &str) {
     // 2. Native clipboard command on a detached thread so UI never blocks.
     let owned = text.to_string();
     thread::spawn(move || {
+        // clip.exe reads its input in the console code page unless it starts with
+        // a UTF-16 byte-order mark: UTF-8 bytes came out as mojibake.
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(owned.encode_utf16().flat_map(u16::to_le_bytes)).collect();
         let try_cmd = |cmd: &str, args: &[&str]| -> bool {
-            let Ok(mut child) = std::process::Command::new(cmd)
-                .args(args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            else {
+            let mut c = std::process::Command::new(cmd);
+            c.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: never touch atom's console
+            }
+            let Ok(mut child) = c.spawn() else {
                 return false;
             };
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(owned.as_bytes());
+                let _ = stdin.write_all(if cmd.starts_with("clip") { &utf16 } else { owned.as_bytes() });
             }
             child.wait().map(|s| s.success()).unwrap_or(false)
         };
@@ -7834,6 +7954,7 @@ See [atom](https://example.com) now.";
 
         // Backspace/Delete/kill/paste invoke on_input_changed cleanly for /resume picker.
         ui.sessions = vec![crate::agent::SessionInfo { id: "abc".into(), title: "demo".into(), age: "now".into() }];
+        ui.sessions_at = Some(Instant::now());
         ui.handle(Msg::Term(Event::Paste("/resume abc".into())));
         assert_eq!(ui.menu().len(), 1);
         ui.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));

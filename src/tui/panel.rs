@@ -266,7 +266,7 @@ impl Ui {
         true
     }
 
-    pub(super) fn palette(&self) -> Panel {
+    pub(super) fn palette(&mut self) -> Panel {
         let mut entries: Vec<_> = COMMANDS
             .iter()
             .map(|(n, d, _)| (format!("/{n}"), d.to_string()))
@@ -286,8 +286,10 @@ impl Ui {
         for (m, _) in &self.models {
             entries.push((format!("/model {m}"), "switch model".into()))
         }
-        for s in crate::agent::list_sessions(&std::env::current_dir().unwrap_or_default()) {
-            entries.push((format!("/resume {}", s.id), s.title))
+        // Listed in the background at startup and on /resume; rescanning here froze the palette.
+        self.ensure_sessions();
+        for s in &self.sessions {
+            entries.push((format!("/resume {}", s.id), s.title.clone()))
         }
         Panel::Palette {
             query: String::new(),
@@ -359,7 +361,7 @@ impl Ui {
                     query.pop();
                     *selected = 0
                 }
-                KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                KeyCode::Char(c) if (!ctrl || (cfg!(windows) && k.modifiers.contains(KeyModifiers::ALT))) && !c.is_control() => {
                     query.push(c);
                     *selected = 0
                 }
@@ -411,7 +413,7 @@ impl Ui {
                     query.pop();
                     *selected = 0;
                 }
-                KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                KeyCode::Char(c) if (!ctrl || (cfg!(windows) && k.modifiers.contains(KeyModifiers::ALT))) && !c.is_control() => {
                     query.push(c);
                     *selected = 0;
                 }

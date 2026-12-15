@@ -708,6 +708,11 @@ pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
             "input_schema": obj(json!({"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}), &["question"])}));
     }
     d.as_array_mut().unwrap().push(crate::agent::batch::definition());
+    // Without a Python here every call failed with "interpreter died" and the
+    // model kept retrying (common on Windows, where `python` may be a store stub).
+    if cfg!(windows) && !code_mode() && !python_available() {
+        d.as_array_mut().unwrap().retain(|t| t["name"] != "python");
+    }
     if eager {
         for t in d.as_array_mut().into_iter().flatten() {
             t["eager_input_streaming"] = true.into();
@@ -2390,12 +2395,10 @@ pub fn shell() -> &'static (PathBuf, Vec<&'static str>, &'static str) {
     static S: std::sync::OnceLock<(PathBuf, Vec<&str>, &str)> = std::sync::OnceLock::new();
     S.get_or_init(|| {
         if cfg!(windows) {
-            // Git's bash, not WSL's (a different machine).
-            let git = std::env::var_os("PATH").and_then(|p| {
-                std::env::split_paths(&p).map(|d| d.join("bash.exe")).find(|b| b.is_file() && b.to_string_lossy().to_lowercase().contains("git"))
-            });
-            match git {
+            match git_bash() {
                 Some(b) => (b, vec!["-c"], "bash"),
+                // PowerShell 7 understands `&&`/`||`; 5.1 is the fallback.
+                None if on_path("pwsh.exe") => ("pwsh".into(), vec!["-NoProfile", "-NonInteractive", "-Command"], "PowerShell"),
                 None => ("powershell".into(), vec!["-NoProfile", "-NonInteractive", "-Command"], "PowerShell"),
             }
         } else {
@@ -2404,9 +2407,59 @@ pub fn shell() -> &'static (PathBuf, Vec<&'static str>, &'static str) {
     })
 }
 
+/// The shell as the model should hear it. Windows PowerShell 5.1 has no `&&`
+/// or `||`, and bash-isms like `2>/dev/null` fail there.
+pub fn shell_label() -> String {
+    let (prog, _, name) = shell();
+    if *name == "PowerShell" && prog.as_os_str() == "powershell" {
+        "Windows PowerShell 5.1 (no && or ||: chain with `;` and check $LASTEXITCODE; no bash syntax)".into()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Git for Windows' bash, never System32\bash.exe (the WSL launcher: a
+/// different machine). The default Git install only puts `Git\cmd` on PATH,
+/// so also look next to git.exe and in the usual install folders.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn git_bash() -> Option<PathBuf> {
+    let env = |v: &str| std::env::var_os(v).filter(|x| !x.is_empty()).map(PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let mut cands: Vec<PathBuf> = dirs.iter().map(|d| d.join("bash.exe")).filter(|b| b.to_string_lossy().to_lowercase().contains("git")).collect();
+    for d in &dirs {
+        if d.join("git.exe").is_file() {
+            // …\Git\cmd\git.exe or …\Git\mingw64\bin\git.exe → …\Git\bin\bash.exe
+            for up in d.ancestors().skip(1).take(2) {
+                cands.push(up.join("bin").join("bash.exe"));
+            }
+        }
+    }
+    for (var, rel) in [("ProgramFiles", "Git"), ("ProgramW6432", "Git"), ("ProgramFiles(x86)", "Git"), ("LOCALAPPDATA", "Programs\\Git"), ("USERPROFILE", "scoop\\apps\\git\\current")] {
+        if let Some(base) = env(var) {
+            cands.push(base.join(rel).join("bin").join("bash.exe"));
+        }
+    }
+    cands.into_iter().find(|b| b.is_file() && !b.to_string_lossy().to_lowercase().contains("\\system32\\"))
+}
+
 /// Python 3 under its usual name here.
 pub fn python_cmd() -> &'static str {
-    if cfg!(windows) { "python" } else { "python3" }
+    if !cfg!(windows) {
+        return "python3";
+    }
+    // `python` is often only the Microsoft Store stub (WindowsApps), which prints
+    // "Python was not found" and exits; the python.org launcher `py` is the real one.
+    static P: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let works = |cmd: &str| {
+            let mut c = Command::new(cmd);
+            c.args(["-c", "import sys; print(sys.version_info[0])"]).stdin(Stdio::null()).stderr(Stdio::null());
+            detach(&mut c);
+            c.output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "3")
+        };
+        if works("python") || !works("py") { "python" } else { "py" }
+    })
 }
 
 /// Shell script pkexec runs as root: write the NOPASSWD drop-in for `$2` at
@@ -2796,6 +2849,7 @@ fn spawn_shell(cmd: &str, ctx: &Ctx) -> Res<Shell> {
         .env("TERM", "dumb")
         .env("ATOM_SCRATCH", &dir)
         .env("GIT_TERMINAL_PROMPT", "0");
+    no_prompts(&mut c);
     // Nothing to prompt the command with: its stdin is empty.
     detach(&mut c);
     let child = c.spawn().map_err(|e| format!("spawn {}: {e}", shell().2))?;
@@ -2814,6 +2868,23 @@ fn spawn_shell(cmd: &str, ctx: &Ctx) -> Res<Shell> {
         d.store(true, Relaxed);
     });
     Ok(Shell { child, log, len, done })
+}
+
+/// Windows: a child of a CREATE_NO_WINDOW process still has a (hidden) console,
+/// so ssh host-key questions, key passphrases and Git Credential Manager wait
+/// on it forever. Make them fail instead, and keep Python's pipes UTF-8 rather
+/// than the ANSI code page (non-ASCII output crashed scripts with 'charmap').
+fn no_prompts(c: &mut Command) {
+    if cfg!(windows) {
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+            c.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        c.env("GCM_INTERACTIVE", "never")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            // MSBuild's reusable nodes outlive the command and hold its output pipe.
+            .env("MSBUILDDISABLENODEREUSE", "1");
+    }
 }
 
 /// Own session with no terminal (Windows: own process group, no console
@@ -2919,14 +2990,18 @@ pub fn jobs_running() -> bool {
 }
 
 /// Number of background jobs currently running.
+/// The UI asks on every frame, so it never waits for the lock: while a job is
+/// being killed or listed it gets the last count instead of freezing.
 pub fn jobs_running_count() -> usize {
-    let mut js = jobs().lock().unwrap();
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    let Ok(mut js) = jobs().try_lock() else { return LAST.load(Relaxed) };
     let mut n = 0;
     for j in js.iter_mut() {
         if matches!(j.child.try_wait(), Ok(None)) {
             n += 1;
         }
     }
+    LAST.store(n, Relaxed);
     n
 }
 
@@ -2951,20 +3026,28 @@ pub fn unreported_jobs() -> bool {
 }
 
 pub fn finished_jobs() -> Vec<String> {
-    let mut js = jobs().lock().unwrap();
-    let mut notes = vec![];
-    for j in js.iter_mut() {
-        if !j.reported && !matches!(j.child.try_wait(), Ok(None)) {
-            j.reported = true;
+    let done: Vec<(usize, String, PathBuf, String)> = {
+        let mut js = jobs().lock().unwrap();
+        js.iter_mut()
+            .filter_map(|j| {
+                if j.reported || matches!(j.child.try_wait(), Ok(None)) {
+                    return None;
+                }
+                j.reported = true;
+                Some((j.id, j.cmd.clone(), j.log.clone(), job_status(j)))
+            })
+            .collect()
+    };
+    // Logs are read after the lock is released: the UI polls the registry.
+    done.into_iter()
+        .map(|(id, cmd, log, st)| {
             // The command's output and exit status are what the model asked
             // for: hand all of it back, capped, when it is large.
-            let (raw, partial) = excerpt(&j.log, 0);
-            let body = cap_at(clean(&raw), &j.log, partial);
-            let st = job_status(j);
-            notes.push(format!("[background job {} {st}: {}]\n{body}", j.id, j.cmd).trim_end().to_string());
-        }
-    }
-    notes
+            let (raw, partial) = excerpt(&log, 0);
+            let body = cap_at(clean(&raw), &log, partial);
+            format!("[background job {id} {st}: {cmd}]\n{body}").trim_end().to_string()
+        })
+        .collect()
 }
 
 fn jobs() -> &'static Mutex<Vec<BgJob>> {
@@ -2975,13 +3058,19 @@ fn jobs() -> &'static Mutex<Vec<BgJob>> {
 /// Kill every background job belonging to `session_id` and remove them from the registry.
 #[allow(dead_code)]
 fn kill_session_jobs(session_id: u64) {
-    let mut js = jobs().lock().unwrap();
-    for j in js.iter_mut() {
-        if j.session_id == session_id && matches!(j.child.try_wait(), Ok(None)) {
+    let mut gone: Vec<BgJob> = vec![];
+    {
+        let mut js = jobs().lock().unwrap();
+        let mut k = 0;
+        while k < js.len() {
+            if js[k].session_id == session_id { gone.push(js.remove(k)) } else { k += 1 }
+        }
+    }
+    for mut j in gone {
+        if matches!(j.child.try_wait(), Ok(None)) {
             kill_group(&mut j.child);
         }
     }
-    js.retain(|j| j.session_id != session_id);
 }
 
 /// Kill every background job and Python session (on exit).
@@ -3006,6 +3095,17 @@ fn job_status(j: &mut BgJob) -> String {
 
 fn job(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
     let _ = cancel;
+    // Kill the process tree without holding the registry lock: taskkill takes up
+    // to a second on Windows and the UI reads the registry on every frame.
+    if i["kill"].as_bool() == Some(true) {
+        let pid = i["id"].as_u64().and_then(|id| {
+            jobs().lock().unwrap().iter_mut().find(|j| j.id == id as usize && j.session_id == ctx.session_id).and_then(|j| matches!(j.child.try_wait(), Ok(None)).then(|| j.child.id()))
+        });
+        if let Some(pid) = pid {
+            kill_tree(pid);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
     let mut js = jobs().lock().unwrap();
     let Some(id) = i["id"].as_u64() else {
         let mut out = String::new();
@@ -3021,8 +3121,8 @@ fn job(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
         .find(|j| j.id == id_usize && j.session_id == ctx.session_id)
         .ok_or_else(|| format!("no job {id}"))?;
     if i["kill"].as_bool() == Some(true) && matches!(j.child.try_wait(), Ok(None)) {
-        kill_group(&mut j.child);
-        thread::sleep(Duration::from_millis(50));
+        let _ = j.child.kill();
+        let _ = j.child.wait();
     }
     let st = job_status(j);
     j.reported |= st != "running";
@@ -3886,7 +3986,7 @@ fn grep(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Portable non-rg fallback on both Unix and Windows: uses walk() so .git/target/node_modules are skipped.
-            let found = search_files(&ctx.cwd, &root, pat, ic, files, filter, max.saturating_add(10_000));
+            let found = search_files_until(&ctx.cwd, &root, pat, ic, files, filter, max.saturating_add(10_000), cancel)?;
             if found.is_empty() {
                 return Ok("no matches".into());
             }
@@ -4053,9 +4153,21 @@ fn sorted_files(paths: Vec<String>, ctx: &Ctx) -> String {
 /// Files under `root` (relative, '/'-separated), skipping VCS and build
 /// directories: the search and listing for machines without ripgrep.
 fn walk(root: &Path) -> Vec<String> {
-    const SKIP: [&str; 6] = [".git", "node_modules", "target", ".venv", "__pycache__", ".hg"];
+    walk_until(root, &AtomicBool::new(false))
+}
+
+/// Without ripgrep there's no .gitignore: skip the usual heavy folders (and, when
+/// started in a Windows profile, AppData), and stop when interrupted.
+fn walk_until(root: &Path, cancel: &AtomicBool) -> Vec<String> {
+    const SKIP: [&str; 17] = [
+        ".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".hg", ".svn", ".next", ".nuxt", ".gradle", ".vs", ".idea", ".tox",
+        ".mypy_cache", "AppData", "$RECYCLE.BIN",
+    ];
     let (mut out, mut stack) = (vec![], vec![PathBuf::new()]);
     while let Some(rel) = stack.pop() {
+        if cancel.load(Relaxed) {
+            break;
+        }
         for e in fs::read_dir(root.join(&rel)).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let p = rel.join(&name);
@@ -4131,25 +4243,42 @@ fn glob_match(pat: &str, path: &str) -> bool {
 }
 
 /// Literal search through text files: "path:line:text", or just paths.
+#[cfg(test)]
 fn search_files(cwd: &Path, root: &Path, pat: &str, ic: bool, files_only: bool, filter: Option<&str>, limit: usize) -> Vec<String> {
+    search_files_until(cwd, root, pat, ic, files_only, filter, limit, &AtomicBool::new(false)).unwrap_or_default()
+}
+
+/// The grep fallback when ripgrep isn't installed: the same regex syntax.
+#[allow(clippy::too_many_arguments)]
+fn search_files_until(cwd: &Path, root: &Path, pat: &str, ic: bool, files_only: bool, filter: Option<&str>, limit: usize, cancel: &AtomicBool) -> Res<Vec<String>> {
     let base = cwd.join(root);
-    let needle = if ic { pat.to_lowercase() } else { pat.to_string() };
+    let re = regex::RegexBuilder::new(pat).case_insensitive(ic).size_limit(32 << 20).build().map_err(|e| format!("grep: bad pattern: {e}"))?;
     let shown = |rel: &str| if root == Path::new(".") { rel.to_string() } else { format!("{}/{rel}", root.to_string_lossy().replace('\\', "/")) };
     let mut out = vec![];
     // A file given directly is searched as is.
-    let list = if base.is_file() { vec![String::new()] } else { walk(&base) };
+    let list = if base.is_file() { vec![String::new()] } else { walk_until(&base, cancel) };
+    if cancel.load(Relaxed) {
+        return Err("interrupted".into());
+    }
     for rel in list {
+        if cancel.load(Relaxed) {
+            return Err("interrupted".into());
+        }
         if filter.is_some_and(|g| !glob_match(g, &rel)) {
             continue;
         }
-        let Ok(data) = fs::read(if rel.is_empty() { base.clone() } else { base.join(&rel) }) else { continue };
+        let path = if rel.is_empty() { base.clone() } else { base.join(&rel) };
+        // Logs, dumps and databases: not source, and reading them whole stalls.
+        if fs::metadata(&path).is_ok_and(|m| m.len() > 16 << 20) {
+            continue;
+        }
+        let Ok(data) = fs::read(&path) else { continue };
         if data[..data.len().min(8192)].contains(&0) {
             continue;
         }
         let name = if rel.is_empty() { root.to_string_lossy().replace('\\', "/") } else { shown(&rel) };
         for (n, line) in String::from_utf8_lossy(&data).lines().enumerate() {
-            let hit = if ic { line.to_lowercase().contains(&needle) } else { line.contains(&needle) };
-            if hit {
+            if re.is_match(line) {
                 out.push(if files_only { name.clone() } else { format!("{name}:{}:{}", n + 1, &line[..floor(line, 300)]) });
                 if files_only || out.len() >= limit {
                     break;
@@ -4160,7 +4289,7 @@ fn search_files(cwd: &Path, root: &Path, pat: &str, ic: bool, files_only: bool, 
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 /// A tool the model made for a project: a command with named parameters.
@@ -4689,9 +4818,9 @@ fn bridge_catalog(ctx: &Ctx) -> String {
 /// ({"out", "error", "images"}). Every script runs under a real-time alarm, so
 /// a script that never returns is interrupted and the session survives with its
 /// variables instead of wedging the tool forever.
-const PY_DRIVER: &str = r##"import ast, io, json, os, signal, socket as _socket, sys, tempfile, time, traceback
-proto = os.fdopen(os.dup(1), 'w', buffering=1)
-inp = os.fdopen(os.dup(0), 'r')
+const PY_DRIVER: &str = r##"import _thread, ast, io, json, os, signal, socket as _socket, sys, tempfile, threading, time, traceback
+proto = os.fdopen(os.dup(1), 'w', buffering=1, encoding='utf-8')
+inp = os.fdopen(os.dup(0), 'r', encoding='utf-8')
 os.dup2(os.open(os.devnull, os.O_RDWR), 0)
 real = (os.dup(1), os.dup(2))
 scratch = os.environ.get('ATOM_SCRATCH', '.')
@@ -4700,8 +4829,10 @@ class _Timeout(Exception):
     pass
 def _on_alarm(signum, frame):
     raise _Timeout()
-# Windows has no SIGALRM: there the Rust side's bounded wait is the only deadline.
+# Windows has no SIGALRM: there a watchdog thread interrupts the main thread
+# (works for Python code; a blocking C call still falls to the Rust backstop).
 _alarm = hasattr(signal, 'setitimer')
+_timer = None
 if _alarm:
     signal.signal(signal.SIGALRM, _on_alarm)
 # The moment this script's budget runs out; bridged calls use it too so a nested
@@ -4808,16 +4939,24 @@ while True:
         _deadline = time.monotonic() + budget
         if _alarm:
             signal.setitimer(signal.ITIMER_REAL, budget)
+        else:
+            _timer = threading.Timer(budget, _thread.interrupt_main)
+            _timer.daemon = True
+            _timer.start()
         try:
             run(code)
-        except _Timeout:
-            err = 'Timeout: the script was still running after %ss and was interrupted. Variables and imports it set before that are kept; do less per call, raise timeout=, or move the long work to the background.' % budget
         except BaseException as e:
-            fr = [f for f in traceback.extract_tb(e.__traceback__) if f.filename != '<string>' and not f.filename.startswith('<frozen')]
-            err = ''.join(['Traceback (most recent call last):\n'] + traceback.format_list(fr) + traceback.format_exception_only(type(e), e))
+            if isinstance(e, _Timeout) or (_timer is not None and isinstance(e, KeyboardInterrupt) and time.monotonic() >= _deadline - 0.05):
+                err = 'Timeout: the script was still running after %ss and was interrupted. Variables and imports it set before that are kept; do less per call, raise timeout=, or move the long work to the background.' % budget
+            else:
+                fr = [f for f in traceback.extract_tb(e.__traceback__) if f.filename != '<string>' and not f.filename.startswith('<frozen')]
+                err = ''.join(['Traceback (most recent call last):\n'] + traceback.format_list(fr) + traceback.format_exception_only(type(e), e))
         finally:
             if _alarm:
                 signal.setitimer(signal.ITIMER_REAL, 0)
+            elif _timer is not None:
+                _timer.cancel()
+                _timer = None
             _deadline = None
         sys.stdout.flush()
         sys.stderr.flush()
@@ -4860,6 +4999,8 @@ fn py_start(ctx: &Ctx) -> Res<Py> {
         .current_dir(&ctx.cwd)
         .env("MPLBACKEND", "Agg")
         .env("ATOM_SCRATCH", &dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -6024,6 +6165,10 @@ mod tests {
         let w = Path::new("w");
         assert_eq!(search_files(&c.cwd, w, "main", true, false, Some("*.rs"), 10), ["w/src/a.rs:1:fn Main() {}"]);
         assert_eq!(search_files(&c.cwd, w, "main", false, true, None, 10), ["w/notes.md"]);
+        // Without ripgrep the pattern is still a regex, as the tool promises.
+        assert_eq!(search_files(&c.cwd, w, r"fn\s+Ma[i]n|nothing", false, false, None, 10), ["w/src/a.rs:1:fn Main() {}"]);
+        assert!(search_files_until(&c.cwd, w, "(", false, false, None, 10, &AtomicBool::new(false)).unwrap_err().contains("bad pattern"));
+        assert!(search_files_until(&c.cwd, w, "main", true, false, None, 10, &AtomicBool::new(true)).is_err());
     }
 
     #[test]
@@ -6205,9 +6350,9 @@ mod tests {
         assert!(!ok && out.contains("Timeout") && out.contains("interrupted"), "{out}");
         // Interrupted by the driver's own deadline, long before the Rust backstop.
         assert!(started.elapsed() < Duration::from_secs(6), "took {:?}", started.elapsed());
-        // Windows lacks SIGALRM, so the driver replaces the interpreter.
-        if cfg!(windows) {
-            assert!(out.contains("restarted"), "{out}");
+        // Windows lacks SIGALRM: a watchdog interrupts the script, and if the
+        // interpreter is stuck in a C call the driver replaces it instead.
+        if cfg!(windows) && out.contains("restarted") {
             assert_eq!(go("python", json!({"code": "print('keep' in globals())"}), &c), (true, "False".into()));
             return;
         }
@@ -6974,7 +7119,7 @@ print(sorted(v.strip() for v in r.values()))
         let names: Vec<&str> = main_defs.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         let all_defs = all_defs(true, true);
         let all: Vec<&str> = all_defs.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"python") && names.contains(&"memory"));
+        assert!((names.contains(&"python") || (cfg!(windows) && !python_available())) && names.contains(&"memory"));
         assert!(all.contains(&"symbol") && all.contains(&"memory") && all.contains(&"bash"));
         if code_mode() {
             assert!(!names.contains(&"bash") && !names.contains(&"edit"), "{names:?}");

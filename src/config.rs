@@ -293,7 +293,7 @@ fn write_atomic_inner(path: &Path, data: &[u8], private: bool) -> io::Result<()>
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, &target) {
+    if let Err(e) = rename_replace(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -305,6 +305,35 @@ fn write_atomic_inner(path: &Path, data: &[u8], private: bool) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+/// Replace `to` with `from`. On Windows a rename over a file fails while an
+/// antivirus scanner, indexer or editor briefly holds it open, or when it is
+/// read-only, so clear that flag and retry for a moment before giving up.
+fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Ok(m) = fs::metadata(to) {
+            let mut p = m.permissions();
+            if p.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                p.set_readonly(false);
+                let _ = fs::set_permissions(to, p);
+            }
+        }
+        let mut wait = 10;
+        loop {
+            match fs::rename(from, to) {
+                Err(e) if wait <= 640 && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(wait));
+                    wait *= 2;
+                }
+                r => return r,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    fs::rename(from, to)
 }
 
 /// Write through a synced unique sibling temp file and rename, preserving
@@ -321,7 +350,14 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    // On Windows HOME is often set by Git Bash/MSYS or a domain policy (a network
+    // share), while every other tool (Claude Code, Codex, Node) uses USERPROFILE.
+    let (first, second) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
+    std::env::var_os(first)
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os(second).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// $XDG_* when set; else Windows' %APPDATA% / %LOCALAPPDATA%, or ~/.config
@@ -1406,7 +1442,9 @@ fn open_browser(url: &str) -> bool {
     let (prog, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("open", vec![url])
     } else if cfg!(windows) {
-        ("cmd", vec!["/c", "start", "", url])
+        // Not `cmd /c start`: cmd splits an unquoted URL at every `&`, so the
+        // browser got a truncated sign-in link and login waited for 5 minutes.
+        ("rundll32", vec!["url.dll,FileProtocolHandler", url])
     } else {
         ("xdg-open", vec![url])
     };
@@ -1459,6 +1497,9 @@ fn callback_listener(port: u16) -> Option<std::sync::mpsc::Receiver<String>> {
         while std::time::Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut s, _)) => {
+                    // Windows sockets inherit the listener's non-blocking mode, so the read
+                    // would return WouldBlock at once and drop the redirect with the code.
+                    let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut buf = [0u8; 8192];
                     let n = s.read(&mut buf).unwrap_or(0);

@@ -871,6 +871,7 @@ pub fn attach(dir: &Path) {
         shutting_down: false,
         dir: Some(dir.to_path_buf()),
     };
+    flush_meta();
     let Some(v) = fs::read_to_string(dir.join("agents").join("team.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return };
     // Restore unread main queue so crash/restart never drops reports, messages, or tallies.
     t.main = v["main"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
@@ -951,6 +952,8 @@ pub fn shutdown() {
     }
     t.shutting_down = false;
     save_meta(&t);
+    drop(t);
+    flush_meta();
 }
 
 /// The team's state (not the conversations: each agent saves its own).
@@ -979,8 +982,35 @@ fn save_meta(t: &Team) {
         .map(|p| json!({"id": p.id, "by": p.by, "text": p.text, "votes": p.votes.iter().map(|v| json!([v.0, v.1, v.2])).collect::<Vec<_>>(), "tallied": p.tallied, "open": p.open}))
         .collect();
     let d = dir.join("agents");
-    let _ = fs::create_dir_all(&d);
-    let _ = write_atomic(&d.join("team.json"), json!({"mates": mates, "proposals": proposals, "main": t.main}).to_string().as_bytes());
+    let data = json!({"mates": mates, "proposals": proposals, "main": t.main}).to_string();
+    // Callers hold the team lock, which the UI also takes every frame: the
+    // synced write (slow on NTFS) happens on a writer thread, in order.
+    static W: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<(PathBuf, String)>>> = std::sync::OnceLock::new();
+    let tx = W.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, String)>();
+        std::thread::spawn(move || {
+            for (d, data) in rx {
+                let _ = fs::create_dir_all(&d);
+                let _ = write_atomic(&d.join("team.json"), data.as_bytes());
+                META_PENDING.fetch_sub(1, Relaxed);
+            }
+        });
+        Mutex::new(tx)
+    });
+    META_PENDING.fetch_add(1, Relaxed);
+    if tx.lock().unwrap_or_else(|e| e.into_inner()).send((d, data)).is_err() {
+        META_PENDING.fetch_sub(1, Relaxed);
+    }
+}
+
+static META_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wait (briefly) until queued team.json writes are on disk.
+fn flush_meta() {
+    let t0 = Instant::now();
+    while META_PENDING.load(Relaxed) > 0 && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// An agent's conversation, saved after each step (including MCP generation & context tokens).

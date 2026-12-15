@@ -533,7 +533,7 @@ fn bin_cache() -> &'static Mutex<BinCache> {
     })
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(bin: &str) -> Option<PathBuf> {
     let p = Path::new(bin);
     if p.components().count() > 1 {
         return is_executable_file(p).then(|| p.to_path_buf());
@@ -726,7 +726,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Convert a filesystem path to a `file://` URI (supports Unix, Windows drive paths, UNC, and percent-encoding).
-fn path_to_uri(path: &Path) -> String {
+pub(crate) fn path_to_uri(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut out = String::with_capacity(raw.len() + 16);
 

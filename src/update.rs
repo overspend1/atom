@@ -117,8 +117,17 @@ fn check_runs(path: &Path, tag: &str) -> Res<()> {
 fn swap(tmp: &Path, exe: &Path) -> Res<()> {
     #[cfg(windows)]
     {
-        let old = exe.with_extension("old.exe");
-        let _ = fs::remove_file(&old);
+        // Old copies still running elsewhere can't be deleted, so each update
+        // parks the running binary under its own name and sweeps what it can.
+        if let (Some(dir), Some(stem)) = (exe.parent(), exe.file_stem().and_then(|s| s.to_str())) {
+            let prefix = format!("{stem}.old");
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".exe")) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let old = exe.with_extension(format!("old-{}-{}.exe", std::process::id(), crate::config::now_ms()));
         fs::rename(exe, &old).map_err(|e| format!("cannot replace {}: {e}", exe.display()))?;
         if let Err(e) = fs::rename(tmp, exe) {
             let _ = fs::rename(&old, exe);

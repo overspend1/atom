@@ -35,7 +35,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>;
 
 enum Wire {
-    Stdio { stdin: Arc<Mutex<ChildStdin>>, pending: Pending, child: Mutex<Child> },
+    // Lines go to a writer thread: a server that isn't reading its stdin can
+    // never block a call (or Esc) with a full pipe.
+    Stdio { stdin: mpsc::Sender<String>, pending: Pending, child: Mutex<Child> },
     Http { url: String, headers: Vec<(String, String)>, session: Mutex<Option<String>> },
 }
 
@@ -376,7 +378,10 @@ fn connect(name: &str, c: &Value, cwd: &Path) -> Res<(Arc<Server>, Vec<Tool>, Op
         let Some((prog, args)) = cmd.split_first() else { return Err("needs a command or a url".into()) };
         let _ = fs::create_dir_all(data_dir());
         let log = fs::File::create(data_dir().join(format!("mcp-{}.log", clean(name))));
-        let mut command = Command::new(prog);
+        // Windows: `npx`, `uvx` and most npm-installed servers are .cmd shims that
+        // Command::new only finds when named with their extension.
+        let resolved = if cfg!(windows) { crate::lsp::find_in_path(prog) } else { None };
+        let mut command = Command::new(resolved.as_deref().unwrap_or(Path::new(prog)));
         command
             .args(args)
             .envs(pairs(&c["env"]).into_iter().chain(pairs(&c["environment"])))
@@ -400,7 +405,7 @@ fn connect(name: &str, c: &Value, cwd: &Path) -> Res<(Arc<Server>, Vec<Tool>, Op
         #[cfg(windows)]
         command.creation_flags(0x0800_0000 | 0x0000_0200);
         let mut child = command.spawn().map_err(|e| format!("{prog}: {e}"))?;
-        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let stdin = writer(child.stdin.take().unwrap());
         let pending = Pending::default();
         reader(child.stdout.take().unwrap(), stdin.clone(), pending.clone(), cwd.to_path_buf());
         Wire::Stdio { stdin, pending, child: Mutex::new(child) }
@@ -469,14 +474,34 @@ fn layout(g: &mut Reg) {
     }
 }
 
-fn reader(out: ChildStdout, stdin: Arc<Mutex<ChildStdin>>, pending: Pending, cwd: PathBuf) {
+fn writer(mut stdin: ChildStdin) -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
-        for line in BufReader::new(out).lines() {
-            let Ok(line) = line else { break };
-            let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
+        for line in rx {
+            if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+fn reader(out: ChildStdout, stdin: mpsc::Sender<String>, pending: Pending, cwd: PathBuf) {
+    thread::spawn(move || {
+        let mut out = BufReader::new(out);
+        let mut line = Vec::new();
+        // Bytes, not `lines()`: one non-UTF-8 line (a stray print from a server on a
+        // Windows code page) used to end this thread and leave every later call hanging.
+        loop {
+            line.clear();
+            match out.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let Ok(m) = serde_json::from_slice::<Value>(line.trim_ascii()) else { continue };
             if m.get("method").is_some() {
                 if m.get("id").is_some() {
-                    let _ = writeln!(stdin.lock().unwrap(), "{}", answer(&m, &cwd));
+                    let _ = stdin.send(answer(&m, &cwd).to_string());
                 }
                 continue;
             }
@@ -494,7 +519,7 @@ fn answer(m: &Value, cwd: &Path) -> Value {
     let id = &m["id"];
     match m["method"].as_str() {
         Some("ping") => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-        Some("roots/list") => json!({"jsonrpc": "2.0", "id": id, "result": {"roots": [{"uri": format!("file://{}", cwd.display()), "name": "workspace"}]}}),
+        Some("roots/list") => json!({"jsonrpc": "2.0", "id": id, "result": {"roots": [{"uri": crate::lsp::path_to_uri(cwd), "name": "workspace"}]}}),
         _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported by this client"}}),
     }
 }
@@ -507,7 +532,10 @@ impl Server {
         match &self.wire {
             Wire::Stdio { stdin, pending, .. } => {
                 pending.lock().unwrap().insert(id, tx);
-                writeln!(stdin.lock().unwrap(), "{msg}").map_err(|e| format!("{}: {e}", self.name))?;
+                if stdin.send(msg.to_string()).is_err() {
+                    pending.lock().unwrap().remove(&id);
+                    return Err(format!("MCP server {} stopped", self.name));
+                }
             }
             Wire::Http { .. } => {
                 let s = self.clone();
@@ -548,7 +576,7 @@ impl Server {
     fn send(&self, msg: &Value) {
         match &self.wire {
             Wire::Stdio { stdin, .. } => {
-                let _ = writeln!(stdin.lock().unwrap(), "{msg}");
+                let _ = stdin.send(msg.to_string());
             }
             Wire::Http { .. } => {
                 let _ = self.post(msg);
@@ -745,7 +773,8 @@ while IFS= read -r l; do
     *'"initialize"'*) printf '{"jsonrpc":"2.0","method":"roots/list","id":"r1"}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"t"},"instructions":"Use echo for tests."}}\n' "$id" ;;
     *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo text. More.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}},"annotations":{"readOnlyHint":true}},{"name":"boom","inputSchema":{}}]}}\n' "$id" ;;
-    *'"name":"echo"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"said hi"}]}}\n' "$id" ;;
+    *'"name":"echo"'*) printf '\377\376 not utf-8 log noise\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"said hi"}]}}\n' "$id" ;;
     *'"name":"boom"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"it broke"}],"isError":true}}\n' "$id" ;;
     *'"result"'*) printf '%s\n' "$l" > "$ROOTS_FILE" ;;
   esac
@@ -769,6 +798,7 @@ done"#;
         assert_eq!(call("mcp__t_s__boom", &json!({}), &d, &no), Err("it broke".into()));
         // Through the `mcp` tool: a schema lookup first, then the call.
         assert!(call("mcp", &json!({"name": "mcp__t_s__echo"}), &d, &no).unwrap().contains(r#""text":{"type":"string"}"#));
+        // A non-UTF-8 line before each echo reply must not stop the reader.
         assert_eq!(call("mcp", &json!({"name": "mcp__t_s__echo", "arguments": {"text": "x"}}), &d, &no), Ok("said hi".into()));
         // Zero-arg tool without `arguments` must return schema, NOT execute.
         let zero_schema = call("mcp", &json!({"name": "mcp__t_s__boom"}), &d, &no).unwrap();

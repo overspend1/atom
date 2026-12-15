@@ -45,11 +45,7 @@ impl Ui {
         let path = self.workspace.as_deref().unwrap_or("");
         if !path.is_empty() {
             rows.push(format!("{CYAN}{}{RST}", sanitize_raw(path)));
-            let body = std::fs::metadata(path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() < 1_000_000)
-                .and_then(|_| std::fs::read_to_string(path).ok())
-                .unwrap_or_else(|| "Expected text file under 1 MB".into());
+            let body = pinned_text(path);
             rows.extend(
                 sanitize_raw(&body)
                     .lines()
@@ -91,4 +87,33 @@ impl Ui {
             );
         }
     }
+}
+
+/// The pinned file's text. Frames come up to 60 times a second, and opening a
+/// file is slow on Windows (antivirus scans each open), so look at the disk
+/// at most twice a second and reread only when the file changed.
+fn pinned_text(path: &str) -> String {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant, SystemTime};
+    type Cached = (String, Instant, Option<(SystemTime, u64)>, String);
+    thread_local!(static CACHE: RefCell<Option<Cached>> = const { RefCell::new(None) });
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((p, at, _, body)) = c.as_ref() {
+            if p == path && at.elapsed() < Duration::from_millis(500) {
+                return body.clone();
+            }
+        }
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() < 1_000_000);
+        let stamp = meta.as_ref().and_then(|m| Some((m.modified().ok()?, m.len())));
+        if let Some((p, at, old, body)) = c.as_mut() {
+            if p == path && stamp.is_some() && *old == stamp {
+                *at = Instant::now();
+                return body.clone();
+            }
+        }
+        let body = meta.and_then(|_| std::fs::read_to_string(path).ok()).unwrap_or_else(|| "Expected text file under 1 MB".into());
+        *c = Some((path.to_string(), Instant::now(), stamp, body.clone()));
+        body
+    })
 }

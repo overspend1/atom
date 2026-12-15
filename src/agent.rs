@@ -6316,7 +6316,7 @@ fn build_system(cwd: &Path, scratch: &Path) -> String {
         cwd.display(),
         root.display(),
         std::env::consts::OS,
-        tools::shell().2
+        tools::shell_label()
     );
     s += &format!(
         "\nScratchpad: {} (also $ATOM_SCRATCH in bash), your own directory for temporary files, notes and throwaway scripts; keep those out of the project. Long or backgrounded command output is logged there.",
