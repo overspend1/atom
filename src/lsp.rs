@@ -24,7 +24,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const INIT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Cold servers (node `.cmd` shims on Windows: typescript-language-server, pyright)
+/// can take well over 4 s to initialize; that happens on a background thread.
+const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A query waits this long for a cold server, then falls back to the repo map
+/// while the server keeps starting. Edits don't wait at all.
+const QUERY_START_WAIT: Duration = Duration::from_secs(10);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const POST_EDIT_DIAG_WAIT: Duration = Duration::from_millis(750);
 const FAIL_COOLDOWN: Duration = Duration::from_secs(60);
@@ -76,7 +81,8 @@ pub fn after_file_change(cwd: &Path, path: &Path) -> Option<String> {
     let abs_path = resolve_abs_path(cwd, path);
     let (lang, spec) = detect_server_for_path(&abs_path)?;
     let root = find_workspace_root(&abs_path, cwd, lang.root_markers);
-    let client = get_or_start_client(&root, &spec).ok()?;
+    // Not ready yet: no diagnostics this time rather than stalling the edit.
+    let client = get_or_start_client(&root, &spec, Duration::ZERO).ok()?;
 
     let uri = path_to_uri(&abs_path);
     let uri_key = normalize_uri(&uri);
@@ -144,7 +150,7 @@ pub fn query(
                 return Ok(None);
             };
             let root = find_workspace_root(&abs_path, cwd, lang.root_markers);
-            let Ok(client) = get_or_start_client(&root, &spec) else {
+            let Ok(client) = get_or_start_client(&root, &spec, QUERY_START_WAIT) else {
                 return Ok(None);
             };
 
@@ -203,7 +209,7 @@ pub fn query(
                 return Ok(None);
             };
             let root = find_workspace_root(&abs_path, cwd, lang.root_markers);
-            let Ok(client) = get_or_start_client(&root, &spec) else {
+            let Ok(client) = get_or_start_client(&root, &spec, QUERY_START_WAIT) else {
                 return Ok(None);
             };
 
@@ -226,7 +232,7 @@ pub fn query(
                     return Ok(None);
                 };
                 let root = find_workspace_root(&abs_path, cwd, lang.root_markers);
-                let Ok(client) = get_or_start_client(&root, &spec) else {
+                let Ok(client) = get_or_start_client(&root, &spec, QUERY_START_WAIT) else {
                     return Ok(None);
                 };
 
@@ -269,7 +275,7 @@ pub fn query(
                     return Ok(None);
                 };
                 let root = find_workspace_root(&abs_path, cwd, lang.root_markers);
-                match get_or_start_client(&root, &spec) {
+                match get_or_start_client(&root, &spec, QUERY_START_WAIT) {
                     Ok(c) => c,
                     Err(_) => return Ok(None),
                 }
@@ -648,7 +654,7 @@ fn clients_for_workspace(cwd: &Path) -> Vec<Arc<LspClient>> {
         if has_marker_in_ancestors(&abs_cwd, &primary_markers) {
             if let Some(spec) = detect_server_for_lang(lang) {
                 let root = find_workspace_root(&abs_cwd, &abs_cwd, &primary_markers);
-                if let Ok(client) = get_or_start_client(&root, &spec) {
+                if let Ok(client) = get_or_start_client(&root, &spec, QUERY_START_WAIT) {
                     return vec![client];
                 }
             }
@@ -1726,14 +1732,17 @@ fn registry() -> &'static Mutex<Registry> {
     REG.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-fn get_or_start_client(root: &Path, spec: &ServerSpec) -> Res<Arc<LspClient>> {
+/// The client for `root`, started on a background thread when there's none, waiting
+/// up to `wait` for it to be ready. Concurrent callers share one startup.
+fn get_or_start_client(root: &Path, spec: &ServerSpec, wait: Duration) -> Res<Arc<LspClient>> {
     let key = ClientKey {
         root: canonical_or_lexical(root),
         server_id: spec.id.clone(),
     };
+    let deadline = Instant::now() + wait;
 
     loop {
-        let wait_gate = {
+        let gate = {
             let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(client) = reg.clients.get(&key) {
                 if client.is_alive() {
@@ -1748,56 +1757,46 @@ fn get_or_start_client(root: &Path, spec: &ServerSpec) -> Res<Arc<LspClient>> {
                 reg.failed.remove(&key);
             }
             if let Some(gate) = reg.starting.get(&key) {
-                Some(gate.clone())
+                gate.clone()
             } else {
                 let gate = Arc::new((Mutex::new(false), Condvar::new()));
-                reg.starting.insert(key.clone(), gate);
-                None
+                reg.starting.insert(key.clone(), gate.clone());
+                let (key, spec) = (key.clone(), spec.clone());
+                thread::spawn(move || {
+                    let start_res = LspClient::start(&key.root, &spec);
+                    let gate = {
+                        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                        match start_res {
+                            Ok(client) => {
+                                reg.failed.remove(&key);
+                                reg.clients.insert(key.clone(), client);
+                            }
+                            Err(err) => {
+                                reg.failed.insert(key.clone(), (Instant::now(), err));
+                            }
+                        }
+                        reg.starting.remove(&key)
+                    };
+                    if let Some(gate) = gate {
+                        let (lock, cond) = &*gate;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cond.notify_all();
+                    }
+                });
+                gate
             }
         };
 
-        if let Some(gate) = wait_gate {
-            let (lock, cond) = &*gate;
-            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = Instant::now() + INIT_TIMEOUT + Duration::from_secs(1);
-            while !*done {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(format!("timed out waiting for {} startup", spec.id));
-                }
-                done = cond
-                    .wait_timeout(done, left)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+        let (lock, cond) = &*gate;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("{} is still starting", spec.id));
             }
-            continue;
+            done = cond.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
         }
-
-        // We own the startup slot for `key` (outside the registry lock!).
-        let start_res = LspClient::start(&key.root, spec);
-
-        let gate = {
-            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            let gate = reg.starting.remove(&key);
-            match &start_res {
-                Ok(client) => {
-                    reg.failed.remove(&key);
-                    reg.clients.insert(key.clone(), client.clone());
-                }
-                Err(err) => {
-                    reg.failed.insert(key.clone(), (Instant::now(), err.clone()));
-                }
-            }
-            gate
-        };
-
-        if let Some(gate) = gate {
-            let (lock, cond) = &*gate;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cond.notify_all();
-        }
-
-        return start_res;
+        // Started or failed: the registry has the outcome.
     }
 }
 
@@ -2527,8 +2526,14 @@ mod tests {
             args: vec![],
         });
 
+        let t = Instant::now();
         assert_eq!(after_file_change(&tmp, &src), None);
-        let st = status(&tmp);
+        // The start fails on its own thread; the edit didn't wait for it.
+        let mut st = status(&tmp);
+        while !st.contains("failed (cooldown)") && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+            st = status(&tmp);
+        }
         assert!(st.contains("failed (cooldown)"), "expected cooldown in status:\n{st}");
         assert!(st.contains("broken-mock-lsp"));
         assert!(active_servers().is_empty());
@@ -2753,6 +2758,13 @@ while True:
             "fn helper() -> usize { 42 }\nlet _ = BAD_TYPE;\n",
         )
         .unwrap();
+        // A cold server gives no diagnostics (the edit doesn't wait); once it's up, it does.
+        let t = Instant::now();
+        assert_eq!(after_file_change(&tmp, &file), None);
+        assert!(t.elapsed() < Duration::from_millis(500));
+        while active_servers().is_empty() && t.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(20));
+        }
         let diag_block = after_file_change(&tmp, &file).expect("should receive diagnostics");
         assert!(diag_block.replace('\\', "/").contains("[lsp diagnostics for src/foo.rs: 1 error, 1 warning]"), "{diag_block}");
         assert!(diag_block.contains("2:11 error[E0308]: mismatched types: expected `usize`, found `u64`"), "{diag_block}");
