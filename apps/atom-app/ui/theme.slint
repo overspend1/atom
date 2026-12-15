@@ -1,0 +1,86 @@
+// Atom's palette: the night background, lavender and mint of the logo.
+export global Theme {
+    out property <color> bg: #131419;
+    out property <color> surface: #1a1b21;
+    out property <color> surface2: #22232b;
+    out property <color> surface3: #2b2c36;
+    out property <color> border: #2f3140;
+    out property <color> text: #f3f2f6;
+    out property <color> muted: #9c9db0;
+    out property <color> faint: #6c6d80;
+    out property <color> accent: #ae98e4;
+    out property <color> accent-hi: #cebbef;
+    out property <color> accent-ink: #1c1730;
+    out property <color> mint: #91d8cc;
+    out property <color> danger: #e7a5a5;
+    out property <color> warn: #dfcc9f;
+    out property <color> ok: #b6cba9;
+    out property <color> user-bubble: #2a2540;
+    out property <color> code-bg: #0e0f13;
+    in-out property <string> mono: "monospace";
+    in-out property <bool> compact: false;
+    out property <length> radius: 14px;
+}
+
+export component Icon inherits Path {
+    in property <string> d;
+    in property <color> color: Theme.text;
+    commands: d;
+    fill: color;
+    stroke-width: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    width: 20px;
+    height: 20px;
+}
+
+export global Icons {
+    out property <string> back: "M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z";
+    out property <string> chevron: "M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z";
+    out property <string> send: "M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z";
+    out property <string> stop: "M7 7h10v10H7z";
+    out property <string> add: "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z";
+    out property <string> folder: "M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z";
+    out property <string> computer: "M20 18c1.1 0 1.99-.9 1.99-2L22 6c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2H0v2h24v-2h-4zM4 6h16v10H4V6z";
+    out property <string> info: "M11 7h2v2h-2zm0 4h2v6h-2zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z";
+    out property <string> delete: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
+    out property <string> terminal: "M20 4H4c-1.11 0-2 .9-2 2v12c0 1.1.89 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10zm-2-1h-6v-2h6v2zM7.5 17l-1.41-1.41L8.67 13l-2.59-2.59L7.5 9l4 4-4 4z";
+    out property <string> check: "M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z";
+    out property <string> close: "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
+    out property <string> refresh: "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
+    out property <string> chat: "M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H5.17L4 17.17V4h16v12z";
+    out property <string> bolt: "M7 2v11h3v9l7-12h-4l4-8z";
+    out property <string> up: "M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z";
+    out property <string> down: "M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z";
+}
+
+// The atom: three orbits and a nucleus.
+export component Logo inherits Rectangle {
+    in property <length> size: 64px;
+    width: size;
+    height: size;
+    for d in [
+        "M 192.9 -44.5 A 198 57 -13 1 1 -192.9 44.5 A 198 57 -13 1 1 192.9 -44.5 Z",
+        "M 135.0 144.8 A 198 57 47 1 1 -135.0 -144.8 A 198 57 47 1 1 135.0 144.8 Z",
+        "M -57.9 189.3 A 198 57 107 1 1 57.9 -189.3 A 198 57 107 1 1 -57.9 189.3 Z",
+    ]: Path {
+        commands: d;
+        stroke: @linear-gradient(90deg, Theme.accent 0%, #f8f2ff 50%, Theme.mint 100%);
+        stroke-width: root.size / 32;
+        fill: transparent;
+        viewbox-x: -220;
+        viewbox-y: -220;
+        viewbox-width: 440;
+        viewbox-height: 440;
+        width: 100%;
+        height: 100%;
+    }
+    Rectangle {
+        width: root.size * 0.16;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: #f3edff;
+        border-width: root.size * 0.03;
+        border-color: Theme.accent-hi;
+    }
+}

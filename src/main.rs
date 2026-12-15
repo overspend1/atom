@@ -1,5 +1,6 @@
 mod agent;
 mod api;
+mod app;
 mod http;
 mod cluster;
 mod skills;
@@ -29,7 +30,8 @@ usage: atom [options]        interactive session
        atom login            pick a provider: Claude Code, Google Antigravity, API keys, local servers
        atom models           list models across all configured and discovered providers
        atom mcp              connect the configured MCP servers and list their tools
-       atom serve [--addr IP[:PORT]]  let a paired machine use this one (Tailscale address by default)
+       atom serve [--addr IP[:PORT]]  let a paired machine or the Atom apps use this one (Tailscale address by default)
+       atom serve --local [--port N]  serve the desktop app on this computer (loopback only)
        atom pair ADDRESS CODE  pair with a machine running atom serve
        atom background NAME     start a detached Atom session
        atom attach NAME         reconnect to a running session
@@ -62,6 +64,7 @@ enum Action {
     Models,
     Mcp,
     Serve(Option<String>),
+    ServeLocal(u16),
     Pair(String, String),
     Skills(Vec<String>),
     Update,
@@ -146,14 +149,22 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                     return Ok(Action::Update);
                 }
                 "serve" => {
-                    let mut addr = None;
+                    let (mut addr, mut local, mut port) = (None, false, 0u16);
                     while let Some(a) = args.next() {
                         let (k, inline) = split_flag(&a);
                         match k {
                             "--addr" => addr = Some(take_val("--addr", inline, &mut args, false)?),
+                            "--local" => local = true,
+                            "--port" => port = take_val("--port", inline, &mut args, false)?.parse().map_err(|_| "bad --port".to_string())?,
                             "-h" | "--help" => return Ok(Action::Help),
                             _ => return Err(format!("unknown argument: {a}")),
                         }
+                    }
+                    if local {
+                        if addr.is_some() {
+                            return Err("--local listens on 127.0.0.1 only; drop --addr".into());
+                        }
+                        return Ok(Action::ServeLocal(port));
                     }
                     return Ok(Action::Serve(addr));
                 }
@@ -271,6 +282,9 @@ fn main() {
     if matches!(args.first().map(String::as_str), Some("background" | "attach" | "__host")) {
         return check(background::run(&args));
     }
+    if args.first().is_some_and(|s| s == "__app_worker") {
+        return check(app::worker());
+    }
     if args.first().is_some_and(|s| s == "race") {
         return check(race::run(&args[1..]).map(|s| println!("{s}")));
     }
@@ -286,6 +300,7 @@ fn main() {
         Action::Models => return check(list_models()),
         Action::Mcp => return list_mcp(),
         Action::Serve(addr) => return check(cluster::serve(addr)),
+        Action::ServeLocal(port) => return check(cluster::serve_local(port)),
         Action::Pair(addr, code) => return check(cluster::pair(&addr, &code)),
         Action::Plugins(a) => return check(plugins::cli(&a)),
         Action::Skills(a) => return check(skills::cli(&a)),

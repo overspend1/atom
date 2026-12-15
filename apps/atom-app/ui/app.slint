@@ -1,0 +1,649 @@
+import { ScrollView, AboutSlint, Switch } from "std-widgets.slint";
+import { Theme, Icon, Icons, Logo } from "theme.slint";
+import { Btn, IconBtn, Field, ListRow, SectionTitle, Spinner } from "widgets.slint";
+import { ChatList, Composer, AskCard, ChatItem, Block } from "chat.slint";
+export { Theme }
+
+export struct Computer {
+    name: string,
+    detail: string,
+    local: bool,
+}
+
+export struct Folder {
+    name: string,
+    path: string,
+    git: bool,
+}
+
+export struct SessionRow {
+    id: string,
+    title: string,
+    detail: string,
+    live: bool,
+    busy: bool,
+}
+
+component TopBar inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> can-back;
+    callback back();
+    height: 60px;
+    background: Theme.bg;
+    @children
+    HorizontalLayout {
+        padding-left: root.can-back ? 6px : 18px;
+        padding-right: 10px;
+        spacing: 4px;
+        if root.can-back: IconBtn {
+            icon: Icons.back;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.back(); }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 1px;
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: 18px;
+                font-weight: 700;
+                overflow: elide;
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border.with-alpha(0.6);
+    }
+}
+
+// A centered column, as wide as a phone or a readable desktop page.
+component Page inherits ScrollView {
+    in property <length> max-w: 720px;
+    property <length> side: max(16px, (self.visible-width - self.max-w) / 2);
+    VerticalLayout {
+        alignment: start;
+        padding-top: 18px;
+        padding-bottom: 28px;
+        padding-left: root.side;
+        padding-right: root.side;
+        spacing: 10px;
+        @children
+    }
+}
+
+component EmptyHint inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    in property <string> code;
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 10px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: 16px;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.body;
+            color: Theme.muted;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if root.code != "": Rectangle {
+            border-radius: 10px;
+            background: Theme.code-bg;
+            height: 40px;
+            Text {
+                x: 12px;
+                text: root.code;
+                color: Theme.mint;
+                font-family: Theme.mono;
+                font-size: 14px;
+                vertical-alignment: center;
+                height: parent.height;
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Atom";
+    background: Theme.bg;
+    preferred-width: 1080px;
+    preferred-height: 760px;
+    min-width: 320px;
+    min-height: 460px;
+    default-font-size: 15px;
+
+    // Navigation: computers, pair, projects, browse, sessions, chat, about.
+    in-out property <string> page: "computers";
+    in property <bool> desktop: true;
+    in property <bool> loading;
+    in property <string> toast;
+    in property <string> version;
+    callback back();
+
+    // Computers
+    in property <[Computer]> computers;
+    callback open-computer(int);
+    callback remove-computer(int);
+    callback add-computer();
+    callback show-about();
+
+    // Pairing
+    in-out property <string> pair-addr;
+    in-out property <string> pair-code;
+    in property <string> pair-error;
+    in property <bool> pair-busy;
+    callback do-pair();
+
+    // Projects of one computer
+    in property <string> computer-name;
+    in property <string> computer-detail;
+    in property <[SessionRow]> live;
+    in property <[Folder]> projects;
+    callback attach(string);
+    callback open-project(string);
+    callback browse(string);
+    callback refresh();
+
+    // Folder browser
+    in property <string> browse-path;
+    in property <bool> browse-git;
+    in property <string> parent-path;
+    in property <[Folder]> browse-dirs;
+    callback browse-up();
+    callback browse-open-here();
+
+    // Sessions of one project
+    in property <string> project-name;
+    in property <string> project-path;
+    in property <[SessionRow]> sessions;
+    callback new-chat();
+    callback resume(string);
+
+    // Chat
+    in property <[ChatItem]> items;
+    in property <bool> busy;
+    in property <bool> alive: true;
+    in property <string> status;
+    in property <string> model;
+    in property <string> usage;
+    in property <string> chat-title;
+    in-out property <bool> auto-approve;
+    in property <bool> asking;
+    in property <bool> ask-input;
+    in property <bool> ask-danger;
+    in property <string> ask-summary;
+    in property <string> ask-preview;
+    in property <[string]> ask-options;
+    in property <[string]> models;
+    in-out property <bool> model-menu;
+    in-out property <string> draft;
+    callback send(string);
+    callback stop();
+    callback answer(string);
+    callback toggle(int);
+    callback set-auto(bool);
+    callback pick-model(string);
+    callback want-models();
+
+    property <length> inset-top: self.safe-area-insets.top;
+    property <length> inset-bottom: max(self.safe-area-insets.bottom, self.virtual-keyboard-size.height);
+
+    VerticalLayout {
+        padding-top: root.inset-top;
+        padding-bottom: root.inset-bottom;
+        padding-left: root.safe-area-insets.left;
+        padding-right: root.safe-area-insets.right;
+
+        // ---- computers ----
+        if root.page == "computers": VerticalLayout {
+            Rectangle {
+                height: 60px;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 10px;
+                    spacing: 12px;
+                    Logo {
+                        size: 34px;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: "Atom";
+                        color: Theme.text;
+                        font-size: 22px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    IconBtn {
+                        icon: Icons.info;
+                        tint: Theme.muted;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.show-about(); }
+                    }
+                }
+            }
+            Page {
+                SectionTitle { text: "COMPUTERS"; }
+                for c[i] in root.computers: ListRow {
+                    icon: c.local ? Icons.terminal : Icons.computer;
+                    icon-color: c.local ? Theme.mint : Theme.accent;
+                    title: c.name;
+                    subtitle: c.detail;
+                    trailing-icon: c.local ? Icons.chevron : Icons.delete;
+                    trailing-action: !c.local;
+                    clicked => { root.open-computer(i); }
+                    trailing-clicked => { root.remove-computer(i); }
+                }
+                if root.computers.length == (root.desktop ? 1 : 0): EmptyHint {
+                    title: root.desktop ? "Use your other computers too" : "Use Atom from here";
+                    body: root.desktop ? "Start Atom on another computer with the command below, then add it with the address and code it prints. Tailscale or your local network both work." : "Atom runs on your computer. Start it there with the command below, then add that computer with the address and code it prints. Use your Tailscale or local network address.";
+                    code: "atom serve";
+                }
+                Btn {
+                    text: "Add a computer";
+                    icon: Icons.add;
+                    kind: "tonal";
+                    clicked => { root.add-computer(); }
+                }
+            }
+        }
+
+        // ---- pairing ----
+        if root.page == "pair": VerticalLayout {
+            TopBar {
+                title: "Add a computer";
+                can-back: true;
+                back => { root.back(); }
+            }
+            Page {
+                max-w: 520px;
+                EmptyHint {
+                    title: "On the computer";
+                    body: "Run this in a terminal. It prints an address and a pairing code that works once, for 5 minutes.";
+                    code: "atom serve";
+                }
+                Field {
+                    label: "Address";
+                    placeholder: "100.64.0.5 or my-pc:7477";
+                    text <=> root.pair-addr;
+                    mono: true;
+                }
+                Field {
+                    label: "Pairing code";
+                    placeholder: "8 letters";
+                    text <=> root.pair-code;
+                    mono: true;
+                    accepted => { root.do-pair(); }
+                }
+                if root.pair-error != "": Text {
+                    text: root.pair-error;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    font-size: 14px;
+                }
+                Btn {
+                    text: root.pair-busy ? "Pairing…" : "Pair";
+                    enabled: !root.pair-busy && root.pair-addr != "" && root.pair-code != "";
+                    clicked => { root.do-pair(); }
+                }
+                Text {
+                    text: "Paired devices get full access to that computer: its files, commands and model. The connection is signed with a key only the two of you know.";
+                    color: Theme.faint;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // ---- projects ----
+        if root.page == "projects": VerticalLayout {
+            TopBar {
+                title: root.computer-name;
+                subtitle: root.computer-detail;
+                can-back: true;
+                back => { root.back(); }
+                IconBtn {
+                    x: parent.width - self.width - 10px;
+                    y: (parent.height - self.height) / 2;
+                    icon: Icons.refresh;
+                    tint: Theme.muted;
+                    clicked => { root.refresh(); }
+                }
+            }
+            Page {
+                if root.live.length > 0: SectionTitle { text: "RUNNING NOW"; }
+                for s in root.live: ListRow {
+                    icon: Icons.chat;
+                    icon-color: Theme.mint;
+                    title: s.title == "" ? "New session" : s.title;
+                    subtitle: s.detail;
+                    badge: s.busy ? "WORKING" : "";
+                    clicked => { root.attach(s.id); }
+                }
+                SectionTitle { text: "PROJECTS"; }
+                for p in root.projects: ListRow {
+                    icon: Icons.folder;
+                    title: p.name;
+                    subtitle: p.path;
+                    clicked => { root.open-project(p.path); }
+                }
+                if root.projects.length == 0 && !root.loading: Text {
+                    text: "No projects with Atom sessions yet. Pick a folder to start one.";
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                Btn {
+                    text: "Open a folder";
+                    icon: Icons.folder;
+                    kind: "tonal";
+                    clicked => { root.browse(""); }
+                }
+            }
+        }
+
+        // ---- folder browser ----
+        if root.page == "browse": VerticalLayout {
+            TopBar {
+                title: "Choose a folder";
+                subtitle: root.browse-path;
+                can-back: true;
+                back => { root.back(); }
+            }
+            Page {
+                ListRow {
+                    icon: Icons.up;
+                    icon-color: Theme.muted;
+                    title: "..";
+                    subtitle: "Up one level";
+                    trailing-icon: "";
+                    clicked => { root.browse-up(); }
+                }
+                for d in root.browse-dirs: ListRow {
+                    icon: Icons.folder;
+                    icon-color: d.git ? Theme.mint : Theme.accent;
+                    title: d.name;
+                    badge: d.git ? "GIT" : "";
+                    clicked => { root.browse(d.path); }
+                }
+            }
+            Rectangle {
+                height: 76px;
+                background: Theme.bg;
+                HorizontalLayout {
+                    padding: 16px;
+                    Rectangle { horizontal-stretch: 1; }
+                    Btn {
+                        max-width: 480px;
+                        horizontal-stretch: 1000;
+                        text: "Work in this folder";
+                        icon: Icons.check;
+                        clicked => { root.browse-open-here(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+
+        // ---- sessions of a project ----
+        if root.page == "sessions": VerticalLayout {
+            TopBar {
+                title: root.project-name;
+                subtitle: root.project-path;
+                can-back: true;
+                back => { root.back(); }
+            }
+            Page {
+                Btn {
+                    text: "New chat";
+                    icon: Icons.add;
+                    clicked => { root.new-chat(); }
+                }
+                if root.sessions.length > 0: SectionTitle { text: "EARLIER SESSIONS"; }
+                for s in root.sessions: ListRow {
+                    icon: Icons.chat;
+                    icon-color: s.live ? Theme.mint : Theme.accent;
+                    title: s.title;
+                    subtitle: s.detail;
+                    clicked => { root.resume(s.id); }
+                }
+            }
+        }
+
+        // ---- chat ----
+        if root.page == "chat": VerticalLayout {
+            TopBar {
+                title: root.chat-title == "" ? root.project-name : root.chat-title;
+                subtitle: root.usage == "" ? root.project-path : root.usage;
+                can-back: true;
+                back => { root.back(); }
+                Rectangle {
+                    x: parent.width - self.width - 12px;
+                    y: (parent.height - self.height) / 2;
+                    width: mt.preferred-width + 26px;
+                    height: 32px;
+                    border-radius: 16px;
+                    background: mta.has-hover ? Theme.surface3 : Theme.surface2;
+                    visible: root.model != "";
+                    mt := Text {
+                        text: root.model;
+                        color: Theme.accent-hi;
+                        font-size: 12px;
+                        font-weight: 600;
+                        overflow: elide;
+                        max-width: root.desktop ? 260px : 130px;
+                    }
+                    mta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.model-menu = !root.model-menu;
+                            if root.model-menu { root.want-models(); }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                chat := ChatList {
+                    items: root.items;
+                    busy: root.busy;
+                    status: root.status;
+                    toggle(i) => { root.toggle(i); }
+                }
+                if root.model-menu: Rectangle {
+                    x: parent.width - self.width - 12px;
+                    y: 4px;
+                    width: min(340px, parent.width - 24px);
+                    height: min(420px, parent.height - 16px);
+                    border-radius: 16px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    drop-shadow-blur: 24px;
+                    drop-shadow-color: #00000090;
+                    if root.models.length == 0: HorizontalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        Spinner { y: (parent.height - self.height) / 2; }
+                        Text { text: "Finding models…"; color: Theme.muted; vertical-alignment: center; }
+                    }
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 6px;
+                            for m in root.models: Rectangle {
+                                height: 40px;
+                                border-radius: 10px;
+                                background: mta2.has-hover ? Theme.surface2 : transparent;
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    text: m;
+                                    color: m == root.model ? Theme.accent-hi : Theme.text;
+                                    font-weight: m == root.model ? 700 : 400;
+                                    font-size: 14px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    height: parent.height;
+                                }
+                                mta2 := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.model-menu = false;
+                                        root.pick-model(m);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                vertical-stretch: 0;
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-bottom: 12px;
+                padding-top: 4px;
+                spacing: 8px;
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        max-width: 820px;
+                        horizontal-stretch: 1000;
+                        spacing: 8px;
+                        if root.asking: AskCard {
+                            summary: root.ask-summary;
+                            preview: root.ask-preview;
+                            danger: root.ask-danger;
+                            input-mode: root.ask-input;
+                            prompt: root.ask-summary;
+                            options: root.ask-options;
+                            answer(v) => { root.answer(v); }
+                        }
+                        composer := Composer {
+                            init => { if root.desktop { self.focus-input(); } }
+                            busy: root.busy;
+                            enabled: root.alive;
+                            desktop: root.desktop;
+                            text <=> root.draft;
+                            send(t) => {
+                                root.send(t);
+                                chat.to-bottom();
+                            }
+                            stop => { root.stop(); }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            padding-left: 8px;
+                            Switch {
+                                text: "Auto-approve";
+                                checked <=> root.auto-approve;
+                                toggled => { root.set-auto(self.checked); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if !root.alive: Text {
+                                text: "This session has ended";
+                                color: Theme.danger;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+
+        // ---- about ----
+        if root.page == "about": VerticalLayout {
+            TopBar {
+                title: "About";
+                can-back: true;
+                back => { root.back(); }
+            }
+            Page {
+                max-w: 560px;
+                HorizontalLayout {
+                    alignment: center;
+                    Logo { size: 96px; }
+                }
+                Text {
+                    text: "Atom " + root.version;
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "A coding agent that runs on your computer. This app starts and follows its sessions, from this computer or from your phone.";
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "github.com/riz3y0/atom";
+                    color: Theme.mint;
+                    horizontal-alignment: center;
+                }
+                Rectangle { height: 12px; }
+                HorizontalLayout {
+                    alignment: center;
+                    AboutSlint { max-width: 320px; }
+                }
+            }
+        }
+    }
+
+    if root.loading && root.page != "chat": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 24px - root.inset-bottom;
+        width: 120px;
+        height: 34px;
+        border-radius: 17px;
+        background: Theme.surface2;
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            Spinner { y: (parent.height - self.height) / 2; }
+            Text { text: "Loading"; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+        }
+    }
+
+    if root.toast != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: root.inset-top + 70px;
+        width: min(parent.width - 32px, tt.preferred-width + 36px);
+        height: tt.preferred-height + 22px;
+        border-radius: 14px;
+        background: #3a2427;
+        border-width: 1px;
+        border-color: Theme.danger.with-alpha(0.5);
+        tt := Text {
+            x: 18px;
+            width: parent.width - 36px;
+            text: root.toast;
+            color: Theme.danger;
+            font-size: 14px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+}

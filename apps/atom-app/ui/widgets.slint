@@ -1,0 +1,216 @@
+import { Theme, Icon, Icons } from "theme.slint";
+
+export component Pressable inherits Rectangle {
+    callback clicked();
+    in property <bool> enabled: true;
+    out property <bool> hovered: ta.has-hover;
+    out property <bool> pressed: ta.pressed;
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Filled (primary), tonal or text button.
+export component Btn inherits Rectangle {
+    callback clicked();
+    in property <string> text;
+    in property <string> icon;
+    in property <string> kind: "primary"; // primary, tonal, text, danger
+    in property <bool> enabled: true;
+    height: 44px;
+    min-width: 44px;
+    border-radius: 22px;
+    background: !enabled ? Theme.surface3
+        : kind == "primary" ? (ta.pressed ? Theme.accent-hi.darker(0.1) : ta.has-hover ? Theme.accent-hi : Theme.accent)
+        : kind == "tonal" ? (ta.pressed ? Theme.surface3.brighter(0.1) : ta.has-hover ? Theme.surface3 : Theme.surface2)
+        : kind == "danger" ? (ta.has-hover ? #4a2a2e : #3a2427)
+        : (ta.has-hover ? Theme.surface2 : transparent);
+    animate background { duration: 120ms; }
+    property <color> ink: !enabled ? Theme.faint : kind == "primary" ? Theme.accent-ink : kind == "danger" ? Theme.danger : kind == "text" ? Theme.accent-hi : Theme.text;
+    HorizontalLayout {
+        padding-left: root.text == "" ? 12px : 18px;
+        padding-right: root.text == "" ? 12px : 20px;
+        spacing: 8px;
+        alignment: center;
+        if root.icon != "": Icon {
+            d: root.icon;
+            color: root.ink;
+            y: (parent.height - self.height) / 2;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.ink;
+            font-size: 15px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component IconBtn inherits Rectangle {
+    callback clicked();
+    in property <string> icon;
+    in property <color> tint: Theme.text;
+    in property <bool> enabled: true;
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    background: ta.pressed ? Theme.surface3 : ta.has-hover ? Theme.surface2 : transparent;
+    Icon {
+        d: root.icon;
+        color: root.enabled ? root.tint : Theme.faint;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> mono: false;
+    callback accepted();
+    height: 64px;
+    VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: root.label;
+            color: Theme.muted;
+            font-size: 13px;
+        }
+        Rectangle {
+            height: 44px;
+            border-radius: 12px;
+            background: Theme.surface2;
+            border-width: 1.5px;
+            border-color: input.has-focus ? Theme.accent : Theme.border;
+            animate border-color { duration: 120ms; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                input := TextInput {
+                    text <=> root.text;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-family: root.mono ? Theme.mono : "";
+                    vertical-alignment: center;
+                    single-line: true;
+                    accepted => { root.accepted(); }
+                }
+            }
+            if root.text == "": Text {
+                x: 14px;
+                text: root.placeholder;
+                color: Theme.faint;
+                font-size: 16px;
+                vertical-alignment: center;
+                height: parent.height;
+            }
+        }
+    }
+}
+
+// A row in a list: icon, title, subtitle, chevron.
+export component ListRow inherits Rectangle {
+    callback clicked();
+    callback trailing-clicked();
+    in property <string> icon;
+    in property <color> icon-color: Theme.accent;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> badge;
+    in property <color> badge-color: Theme.mint;
+    in property <string> trailing-icon: Icons.chevron;
+    in property <bool> trailing-action: false;
+    min-height: 64px;
+    border-radius: Theme.radius;
+    background: ta.pressed ? Theme.surface3 : ta.has-hover ? Theme.surface2 : Theme.surface;
+    animate background { duration: 100ms; }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        spacing: 14px;
+        Rectangle {
+            width: 40px;
+            height: 40px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: root.icon-color.with-alpha(0.14);
+            Icon {
+                d: root.icon;
+                color: root.icon-color;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.badge != "": Rectangle {
+                    border-radius: 8px;
+                    background: root.badge-color.with-alpha(0.16);
+                    width: bt.preferred-width + 14px;
+                    height: 20px;
+                    bt := Text {
+                        text: root.badge;
+                        color: root.badge-color;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                }
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                color: Theme.muted;
+                font-size: 13px;
+                overflow: elide;
+            }
+        }
+        if root.trailing-icon != "": IconBtn {
+            icon: root.trailing-icon;
+            tint: root.trailing-action ? Theme.muted : Theme.faint;
+            y: (parent.height - self.height) / 2;
+            clicked => {
+                if root.trailing-action { root.trailing-clicked(); } else { root.clicked(); }
+            }
+        }
+    }
+}
+
+export component SectionTitle inherits Text {
+    color: Theme.muted;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}
+
+export component Spinner inherits Rectangle {
+    in property <color> tint: Theme.accent;
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    background: root.tint;
+    opacity: 0.35 + 0.65 * abs(sin(animation-tick() / 2.5ms * 1deg));
+}

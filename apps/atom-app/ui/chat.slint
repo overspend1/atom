@@ -1,0 +1,481 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, Icon, Icons } from "theme.slint";
+import { Btn, IconBtn, Spinner } from "widgets.slint";
+
+export struct Block {
+    code: bool,
+    md: styled-text,
+    text: string,
+    lang: string,
+}
+
+export struct ChatItem {
+    kind: string, // user, assistant, tool, note, error
+    id: string,
+    title: string,
+    name: string,
+    detail: string,
+    state: string, // run, ok, fail, wait, queue, deny, skip
+    blocks: [Block],
+    text: string,
+    expanded: bool,
+}
+
+component CodeBlock inherits Rectangle {
+    in property <string> text;
+    in property <string> lang;
+    border-radius: 12px;
+    background: Theme.code-bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout {
+        padding: 12px;
+        padding-top: 8px;
+        spacing: 6px;
+        if root.lang != "": Text {
+            text: root.lang;
+            color: Theme.faint;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        TextInput {
+            text: root.text;
+            read-only: true;
+            wrap: word-wrap;
+            color: #dcdbe6;
+            font-family: Theme.mono;
+            font-size: 13px;
+            selection-background-color: Theme.accent.with-alpha(0.35);
+        }
+    }
+}
+
+component UserRow inherits Rectangle {
+    in property <ChatItem> item;
+    in property <length> avail;
+    HorizontalLayout {
+        alignment: end;
+        Rectangle {
+            max-width: root.avail * 0.85;
+            border-radius: 18px;
+            background: Theme.user-bubble;
+            border-width: 1px;
+            border-color: #3b3456;
+            HorizontalLayout {
+                padding: 12px;
+                padding-left: 16px;
+                padding-right: 16px;
+                TextInput {
+                    text: root.item.text;
+                    read-only: true;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    font-size: 15px;
+                    selection-background-color: Theme.accent.with-alpha(0.35);
+                }
+            }
+        }
+    }
+}
+
+component AssistantRow inherits VerticalLayout {
+    in property <ChatItem> item;
+    spacing: 10px;
+    for b in root.item.blocks: VerticalLayout {
+        if b.code: CodeBlock {
+            text: b.text;
+            lang: b.lang;
+        }
+        if !b.code: StyledText {
+            text: b.md;
+            default-color: Theme.text;
+            default-font-size: 15px;
+            link-color: Theme.mint;
+            selectable: true;
+        }
+    }
+}
+
+component ToolRow inherits Rectangle {
+    in property <ChatItem> item;
+    callback toggle();
+    property <color> tone: item.state == "ok" ? Theme.ok : item.state == "fail" ? Theme.danger : item.state == "wait" ? Theme.warn : item.state == "run" ? Theme.accent : Theme.faint;
+    border-radius: 12px;
+    background: ta.has-hover ? Theme.surface2 : Theme.surface;
+    border-width: 1px;
+    border-color: root.item.state == "wait" ? Theme.warn.with-alpha(0.5) : Theme.border;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggle(); }
+    }
+    VerticalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 10px;
+                if root.item.state == "run": Spinner {
+                    tint: root.tone;
+                }
+                if root.item.state != "run": Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.tone;
+                }
+            }
+            Text {
+                text: root.item.name;
+                color: Theme.accent-hi;
+                font-family: Theme.mono;
+                font-size: 13px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.item.title;
+                color: Theme.muted;
+                font-family: Theme.mono;
+                font-size: 13px;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if root.item.state == "deny" || root.item.state == "skip" || root.item.state == "queue": Text {
+                text: root.item.state == "deny" ? "denied" : root.item.state == "skip" ? "skipped" : "queued";
+                color: Theme.faint;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            if root.item.detail != "": Icon {
+                d: root.item.expanded ? Icons.up : Icons.down;
+                color: Theme.faint;
+                width: 18px;
+                height: 18px;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+        if root.item.expanded && root.item.detail != "": Rectangle {
+            border-radius: 8px;
+            background: Theme.code-bg;
+            height: min(320px, out.preferred-height + 16px);
+            Flickable {
+                content-height: out.preferred-height + 16px;
+                out := TextInput {
+                    x: 10px;
+                    y: 8px;
+                    width: parent.width - 20px;
+                    text: root.item.detail;
+                    read-only: true;
+                    wrap: word-wrap;
+                    color: #cfcedb;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}
+
+component NoteRow inherits Rectangle {
+    in property <ChatItem> item;
+    property <bool> err: item.kind == "error";
+    border-radius: 12px;
+    background: err ? #3a2427 : transparent;
+    HorizontalLayout {
+        padding: err ? 12px : 2px;
+        alignment: err ? stretch : center;
+        TextInput {
+            text: root.item.text;
+            read-only: true;
+            wrap: word-wrap;
+            color: root.err ? Theme.danger : Theme.faint;
+            font-size: 13px;
+            horizontal-alignment: root.err ? left : center;
+        }
+    }
+}
+
+export component ChatList inherits Rectangle {
+    in property <[ChatItem]> items;
+    in property <bool> busy;
+    in property <string> status;
+    callback toggle(int);
+    // Stay pinned to the bottom while new output arrives, until the user scrolls up.
+    in-out property <bool> follow: true;
+    public function to-bottom() {
+        list.content-y = min(0px, list.visible-height - list.content-height);
+        follow = true;
+    }
+    list := ListView {
+        changed content-height => {
+            if root.follow { root.to-bottom(); }
+        }
+        changed content-y => {
+            root.follow = self.content-y <= self.visible-height - self.content-height + 48px;
+        }
+        for item[i] in root.items: Rectangle {
+            HorizontalLayout {
+                padding-left: max(16px, (root.width - 820px) / 2);
+                padding-right: self.padding-left;
+                padding-top: item.kind == "tool" ? 3px : 10px;
+                padding-bottom: item.kind == "tool" ? 3px : 10px;
+                VerticalLayout {
+                    if item.kind == "user": UserRow {
+                        item: item;
+                        avail: min(root.width - 32px, 820px);
+                    }
+                    if item.kind == "assistant": AssistantRow {
+                        item: item;
+                    }
+                    if item.kind == "tool": ToolRow {
+                        item: item;
+                        toggle => { root.toggle(i); }
+                    }
+                    if item.kind == "note" || item.kind == "error": NoteRow {
+                        item: item;
+                    }
+                }
+            }
+        }
+    }
+    if root.busy: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 8px;
+        width: st.preferred-width + 44px;
+        height: 30px;
+        border-radius: 15px;
+        background: Theme.surface2;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 14px;
+            spacing: 8px;
+            Spinner {
+                y: (parent.height - self.height) / 2;
+            }
+            st := Text {
+                text: root.status == "" ? "working" : root.status;
+                color: Theme.muted;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+                max-width: 260px;
+            }
+        }
+    }
+    if !root.follow: IconBtn {
+        x: parent.width - self.width - 16px;
+        y: parent.height - self.height - 8px;
+        icon: Icons.down;
+        tint: Theme.accent;
+        background: Theme.surface2;
+        clicked => { root.to-bottom(); }
+    }
+}
+
+export component Composer inherits Rectangle {
+    in property <bool> busy;
+    in property <bool> enabled: true;
+    in property <bool> desktop;
+    in-out property <string> text;
+    callback send(string);
+    callback stop();
+    public function focus-input() { input.focus(); }
+    function submit() {
+        if root.text != "" && root.enabled {
+            root.send(root.text);
+            root.text = "";
+        }
+    }
+    height: min(200px, max(56px, input.preferred-height + 30px));
+    border-radius: 24px;
+    background: Theme.surface2;
+    border-width: 1.5px;
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.7) : Theme.border;
+    animate border-color { duration: 120ms; }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 8px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        FocusScope {
+            horizontal-stretch: 1;
+            capture-key-pressed(e) => {
+                // Desktop: Enter sends, Shift+Enter is a new line. Phones use the button.
+                if root.desktop && e.text == Key.Return && !e.modifiers.shift && !e.modifiers.control {
+                    root.submit();
+                    return accept;
+                }
+                reject
+            }
+            Flickable {
+                content-height: max(self.height, input.preferred-height);
+                input := TextInput {
+                    width: parent.width;
+                    y: max(0px, (parent.height - self.preferred-height) / 2);
+                    height: max(self.preferred-height, parent.height);
+                    text <=> root.text;
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    font-size: 16px;
+                    vertical-alignment: center;
+                    enabled: root.enabled;
+                }
+            }
+            if root.text == "": Text {
+                x: 0;
+                width: parent.width;
+                horizontal-alignment: left;
+                text: root.busy ? "Add to the conversation…" : "Ask Atom to do something…";
+                color: Theme.faint;
+                font-size: 16px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            width: 40px;
+            VerticalLayout {
+                alignment: end;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 20px;
+                    property <bool> can-send: root.text != "" && root.enabled;
+                    background: root.busy && root.text == "" ? Theme.surface3 : can-send ? Theme.accent : Theme.surface3;
+                    Icon {
+                        d: root.busy && root.text == "" ? Icons.stop : Icons.send;
+                        color: root.busy && root.text == "" ? Theme.danger : can-send ? Theme.accent-ink : Theme.faint;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if root.busy && root.text == "" { root.stop(); } else { root.submit(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AskCard inherits Rectangle {
+    in property <string> summary;
+    in property <string> preview;
+    in property <bool> danger;
+    in property <bool> input-mode;
+    in property <string> prompt;
+    in property <[string]> options;
+    callback answer(string);
+    property <string> reply;
+    border-radius: 20px;
+    background: Theme.surface;
+    border-width: 1.5px;
+    border-color: danger ? Theme.danger.with-alpha(0.7) : Theme.warn.with-alpha(0.55);
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #00000080;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 10px;
+            Icon {
+                d: root.input-mode ? Icons.chat : Icons.bolt;
+                color: root.danger ? Theme.danger : Theme.warn;
+            }
+            Text {
+                text: root.input-mode ? "Atom asks" : root.danger ? "Approve a risky action?" : "Approve this action?";
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.input-mode ? root.prompt : root.summary;
+            color: root.input-mode ? Theme.text : Theme.accent-hi;
+            font-family: root.input-mode ? "" : Theme.mono;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if root.preview != "" && !root.input-mode: Rectangle {
+            border-radius: 10px;
+            background: Theme.code-bg;
+            height: min(220px, pv.preferred-height + 16px);
+            Flickable {
+                content-height: pv.preferred-height + 16px;
+                pv := Text {
+                    x: 10px;
+                    y: 8px;
+                    width: parent.width - 20px;
+                    text: root.preview;
+                    color: #cfcedb;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if !root.input-mode: HorizontalLayout {
+            spacing: 8px;
+            Btn {
+                text: "Allow";
+                icon: Icons.check;
+                horizontal-stretch: 1;
+                clicked => { root.answer("y"); }
+            }
+            if !root.danger: Btn {
+                text: "Always";
+                kind: "tonal";
+                horizontal-stretch: 1;
+                clicked => { root.answer("a"); }
+            }
+            Btn {
+                text: "Deny";
+                kind: "danger";
+                horizontal-stretch: 1;
+                clicked => { root.answer("n"); }
+            }
+        }
+        if root.input-mode: VerticalLayout {
+            spacing: 8px;
+            for o in root.options: Btn {
+                text: o;
+                kind: "tonal";
+                clicked => { root.answer(o); }
+            }
+            Rectangle {
+                height: 44px;
+                border-radius: 12px;
+                background: Theme.surface2;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 4px;
+                    TextInput {
+                        text <=> root.reply;
+                        color: Theme.text;
+                        font-size: 15px;
+                        vertical-alignment: center;
+                        accepted => { root.answer(root.reply); root.reply = ""; }
+                    }
+                    IconBtn {
+                        icon: Icons.send;
+                        tint: Theme.accent;
+                        y: 2px;
+                        clicked => { root.answer(root.reply); root.reply = ""; }
+                    }
+                }
+            }
+            Btn {
+                text: "Skip";
+                kind: "text";
+                clicked => { root.answer("\u{1}skip"); }
+            }
+        }
+    }
+}

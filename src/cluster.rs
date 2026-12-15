@@ -67,7 +67,7 @@ fn check(key: &[u8], parts: &[&[u8]], tag: &str) -> bool {
     hmac::verify(&k, &data, &tag).is_ok()
 }
 
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     let n = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
@@ -97,6 +97,9 @@ fn save_peer(name: &str, peer: Value) -> Res<()> {
     config::save_config(&config_path(), &v)
 }
 
+/// Devices allowed for this process only: the desktop app's own `atom serve --local`.
+static LOCAL_PEERS: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+
 fn peers() -> Vec<(String, Value)> {
     config_json()["peers"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
@@ -124,6 +127,35 @@ fn tailscale_ip() -> Option<String> {
     (o.status.success() && !ip.is_empty()).then_some(ip)
 }
 
+/// `atom serve --local`: for the desktop app on this computer. Listens on
+/// loopback only, and instead of a pairing code prints one JSON line with the
+/// address and a secret that lives only as long as this process.
+pub fn serve_local(port: u16) -> Res<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("listen on 127.0.0.1:{port}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let mut secret = [0u8; 32];
+    SystemRandom::new().fill(&mut secret).map_err(|_| "no randomness")?;
+    LOCAL_PEERS.lock().unwrap().push(("local-app".into(), secret.to_vec()));
+    let srv = Arc::new(Server {
+        code: Mutex::new(None),
+        seen: Mutex::default(),
+        agents: Mutex::default(),
+        ctxs: Mutex::default(),
+        cfg: config::load(),
+        cwd: std::env::current_dir().map_err(|e| e.to_string())?,
+    });
+    println!("{}", json!({"url": format!("http://{addr}"), "peer": "local-app", "secret": hex(&secret), "name": host_name(), "version": env!("CARGO_PKG_VERSION")}));
+    let _ = std::io::stdout().flush();
+    // The app holds our stdin: when it closes (the app quit or crashed), stop.
+    thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        crate::app::close_all();
+        std::process::exit(0);
+    });
+    accept(listener, srv);
+    Ok(())
+}
+
 pub fn serve(addr: Option<String>) -> Res<()> {
     let addr = match addr {
         Some(a) if a.contains(':') => a,
@@ -143,6 +175,7 @@ pub fn serve(addr: Option<String>) -> Res<()> {
     *srv.code.lock().unwrap() = Some((code.clone(), Instant::now(), 0));
     println!("atom serving {} on {addr} ({})", host_name(), std::env::consts::OS);
     println!("pair another machine within 5 minutes:  atom pair {addr} {code}");
+    println!("or, in the Atom app: Add computer → address {addr}, code {code}");
     println!("paired machines get full access here (commands, files, the model). ctrl+c stops.");
     if !addr.starts_with("100.") {
         println!("note: off Tailscale, traffic is signed but not encrypted");
@@ -275,6 +308,13 @@ fn handle(srv: &Server, s: TcpStream) -> Res<()> {
         Err(e) => return reply(&mut w, 401, &json!({"error": e})),
     };
     let i: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if path.starts_with("/app/") {
+        let _ = peer;
+        return match crate::app::route(&path, &i, &srv.cwd) {
+            Ok(v) => reply(&mut w, 200, &v),
+            Err(e) => reply(&mut w, 400, &json!({"error": e})),
+        };
+    }
     let out = match path.as_str() {
         "/info" => json!({"name": host_name(), "os": std::env::consts::OS, "cwd": srv.cwd, "shell": tools::shell().2, "model": srv.cfg.as_ref().map(|c| c.model.clone())}),
         "/run" if i["tool"] == "peer" => json!({"ok": false, "out": "peer calls don't chain through another machine"}),
@@ -316,10 +356,9 @@ fn verify_headers(srv: &Server, h: &HashMap<String, String>) -> Result<PendingAu
     let (Some(peer), Some(time), Some(sig)) = (h.get("x-atom-peer"), h.get("x-atom-time"), h.get("x-atom-sig")) else {
         return Err("unsigned request".into());
     };
-    let secret = peers()
-        .into_iter()
-        .find(|(n, _)| n == peer)
-        .and_then(|(_, p)| p["secret"].as_str().and_then(unhex))
+    let local = LOCAL_PEERS.lock().unwrap().iter().find(|(n, _)| n == peer).map(|(_, s)| s.clone());
+    let secret = local
+        .or_else(|| peers().into_iter().find(|(n, _)| n == peer).and_then(|(_, p)| p["secret"].as_str().and_then(unhex)))
         .ok_or("unknown peer; pair first")?;
     let t: u64 = time.parse().map_err(|_| "bad time")?;
     let now = config::now_ms();
