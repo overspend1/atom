@@ -1292,48 +1292,18 @@ pub fn list_workspace_files(cwd: &Path, max: usize) -> Vec<String> {
         return Vec::new();
     }
     let read_cap = max.saturating_mul(4).max(10_000);
-    if let Ok(mut child) = Command::new("rg")
-        .args(["--files"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        let mut files = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if buf.ends_with(b"\n") {
-                            buf.pop();
-                            if buf.ends_with(b"\r") {
-                                buf.pop();
-                            }
-                        }
-                        let line = String::from_utf8_lossy(&buf);
-                        let clean = line.strip_prefix("./").unwrap_or(&line).replace('\\', "/");
-                        if !clean.is_empty() {
-                            files.push(clean);
-                            if files.len() >= read_cap {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+    // A home directory, C:\ or a network drive can take minutes to list: keep what came in time.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let never = AtomicBool::new(false);
+    let mut files = match Command::new("rg").args(["--files"]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            let (lines, _) = stream_lines(&mut child, read_cap, deadline, &never);
+            let _ = child.kill();
+            let _ = child.wait();
+            lines.into_iter().map(|l| l.strip_prefix("./").unwrap_or(&l).replace('\\', "/")).collect()
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        files.sort();
-        files.truncate(max);
-        return files;
-    }
-    let mut files = walk(cwd);
+        Err(_) => walk_matching(cwd, &never, deadline, read_cap, &|_| true).0,
+    };
     files.sort();
     files.truncate(max);
     files
@@ -1362,7 +1332,7 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
         "symbol" => symbol(i, ctx),
         "memory" => memory(i, ctx),
         "grep" => grep(i, ctx, cancel),
-        "glob" => glob(i, ctx),
+        "glob" => glob(i, ctx, cancel),
         "todo" => todo(i, ctx),
         "make_tool" => make_tool(i, ctx),
         n if crate::plugins::is_tool(n) => crate::plugins::session().tools.get(n)
@@ -4085,7 +4055,82 @@ fn grep(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
     Ok(cap(out, ctx))
 }
 
-fn glob(i: &Value, ctx: &Ctx) -> Res<String> {
+/// glob stops after this many matches, or after the budget, with what it has.
+const GLOB_CAP: usize = 5_000;
+const GLOB_BUDGET: Duration = Duration::from_secs(15);
+/// Above this many matches mtime sorting means a stat per file (slow on NTFS and
+/// network drives), so the list is sorted by path instead.
+const GLOB_STAT_MAX: usize = 1_000;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stop {
+    Done,
+    Cap,
+    Time,
+    Cancel,
+}
+
+/// Lines of a child's stdout until EOF, `max` lines, the deadline or cancel;
+/// kills the child when stopping early. The caller waits on it.
+fn stream_lines(child: &mut std::process::Child, max: usize, deadline: Instant, cancel: &AtomicBool) -> (Vec<String>, Stop) {
+    let Some(stdout) = child.stdout.take() else { return (vec![], Stop::Done) };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                        buf.pop();
+                    }
+                    if !buf.is_empty() && tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut lines = vec![];
+    let stop = loop {
+        if cancel.load(Relaxed) {
+            break Stop::Cancel;
+        }
+        if lines.len() >= max {
+            break Stop::Cap;
+        }
+        if Instant::now() >= deadline {
+            break Stop::Time;
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(l) => lines.push(l),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Stop::Done,
+        }
+    };
+    if stop != Stop::Done {
+        let _ = child.kill();
+    }
+    (lines, stop)
+}
+
+/// First 4 KB of a child's stderr; the rest is drained so the child can't block on a full pipe
+/// (rg over a home directory or C:\ writes an error per unreadable folder).
+fn drain_stderr(child: &mut std::process::Child) -> thread::JoinHandle<String> {
+    let stderr = child.stderr.take();
+    thread::spawn(move || {
+        let mut head = Vec::new();
+        if let Some(mut e) = stderr {
+            let _ = e.by_ref().take(4096).read_to_end(&mut head);
+            let _ = std::io::copy(&mut e, &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    })
+}
+
+fn glob(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
     let raw_pat = arg(i, "pattern")?;
     let root = rel_path(ctx, i["path"].as_str().unwrap_or("."));
     let base = normalize_path(&ctx.cwd, i["path"].as_str().unwrap_or("."));
@@ -4101,64 +4146,100 @@ fn glob(i: &Value, ctx: &Ctx) -> Res<String> {
         let p = p.strip_prefix("./").unwrap_or(&p).replace('\\', "/");
         if root == Path::new(".") { p } else { format!("{}/{p}", root_str.trim_end_matches('/')) }
     };
+    if !base.is_dir() {
+        return Err(format!("glob: {} is not a directory", base.display()));
+    }
+    let deadline = Instant::now() + GLOB_BUDGET;
     let mut rg = Command::new("rg");
-    rg.args(["--files", "-g", pat]).current_dir(&base).stdin(Stdio::null());
-    match rg.output() {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let paths: Vec<String> = stdout
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(|l| prefix_rel(l.to_string()))
-                .collect();
-            if paths.is_empty() && o.status.code() == Some(2) {
-                return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    rg.args(["--files", "-g", pat]).current_dir(&base).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (paths, stop) = match rg.spawn() {
+        Ok(mut child) => {
+            let err = drain_stderr(&mut child);
+            let (lines, stop) = stream_lines(&mut child, GLOB_CAP, deadline, cancel);
+            let status = child.wait().map_err(|e| format!("glob: {e}"))?;
+            let err = err.join().unwrap_or_default();
+            if lines.is_empty() && stop == Stop::Done && status.code() == Some(2) {
+                return Err(err.trim().to_string());
             }
-            Ok(sorted_files(paths, ctx))
+            (lines.into_iter().map(prefix_rel).collect::<Vec<_>>(), stop)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Portable non-rg fallback on both Unix and Windows: uses walk() so .git/target/node_modules are skipped.
-            let paths: Vec<String> = walk(&base)
-                .into_iter()
-                .filter(|p| glob_match(pat, p))
-                .map(prefix_rel)
-                .collect();
-            Ok(sorted_files(paths, ctx))
+            let (found, stop) = walk_matching(&base, cancel, deadline, GLOB_CAP, &|p| glob_match(pat, p));
+            (found.into_iter().map(prefix_rel).collect(), stop)
         }
-        Err(e) => Err(format!("glob: {e}")),
+        Err(e) => return Err(format!("glob: {e}")),
+    };
+    if stop == Stop::Cancel {
+        return Err("glob: interrupted by the user".into());
     }
+    Ok(sorted_files(paths, stop, deadline, cancel, ctx))
 }
 
-/// Newest first, capped at 200.
-fn sorted_files(paths: Vec<String>, ctx: &Ctx) -> String {
-    let mut files: Vec<(SystemTime, String)> = paths
-        .into_iter()
-        .map(|l| {
-            let t = fs::metadata(ctx.cwd.join(&l)).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            (t, l)
-        })
-        .collect();
-    if files.is_empty() {
-        return "no files match".into();
+/// Newest first, capped at 200; a big or partial list is sorted by path and says so.
+fn sorted_files(paths: Vec<String>, stop: Stop, deadline: Instant, cancel: &AtomicBool, ctx: &Ctx) -> String {
+    let total = paths.len();
+    if total == 0 {
+        return match stop {
+            Stop::Time => format!("no files matched within {} s; narrow the pattern or path", GLOB_BUDGET.as_secs()),
+            _ => "no files match".into(),
+        };
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let total = files.len();
-    let mut out: Vec<String> = files.into_iter().take(200).map(|f| f.1).collect();
+    let mut by_time = None;
+    if total <= GLOB_STAT_MAX {
+        let mut files = Vec::with_capacity(total);
+        for l in &paths {
+            if cancel.load(Relaxed) || Instant::now() >= deadline {
+                break;
+            }
+            let t = fs::metadata(ctx.cwd.join(l)).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((t, l.clone()));
+        }
+        if files.len() == total {
+            files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            by_time = Some(files.into_iter().map(|f| f.1).collect::<Vec<_>>());
+        }
+    }
+    let sorted_by_time = by_time.is_some();
+    let mut files = by_time.unwrap_or_else(|| {
+        let mut p = paths;
+        p.sort();
+        p
+    });
+    files.truncate(200);
+    let mut out = files.join("\n");
     if total > 200 {
-        out.push(format!("[{} more files]", total - 200));
+        let more = total - 200;
+        if stop == Stop::Cap {
+            let _ = write!(out, "\n[{more}+ more files; stopped at {GLOB_CAP} matches, narrow the pattern or path]");
+        } else {
+            let _ = write!(out, "\n[{more} more files]");
+        }
     }
-    cap(out.join("\n"), ctx)
+    if stop == Stop::Time {
+        let _ = write!(out, "\n[search stopped after {} s, results are partial; narrow the pattern or path]", GLOB_BUDGET.as_secs());
+    }
+    if !sorted_by_time {
+        out.push_str("\n[sorted by path, not modification time]");
+    }
+    cap(out, ctx)
 }
 
 /// Files under `root` (relative, '/'-separated), skipping VCS and build
 /// directories: the search and listing for machines without ripgrep.
+#[cfg(test)]
 fn walk(root: &Path) -> Vec<String> {
     walk_until(root, &AtomicBool::new(false))
 }
 
-/// Without ripgrep there's no .gitignore: skip the usual heavy folders (and, when
-/// started in a Windows profile, AppData), and stop when interrupted.
 fn walk_until(root: &Path, cancel: &AtomicBool) -> Vec<String> {
+    walk_matching(root, cancel, Instant::now() + Duration::from_secs(86_400), 200_000, &|_| true).0
+}
+
+/// Without ripgrep there's no .gitignore: skip the usual heavy folders (and, when
+/// started in a Windows profile, AppData), and stop when interrupted, at the deadline
+/// or after `max` kept files. Symlinks aren't followed, so link loops can't trap it.
+fn walk_matching(root: &Path, cancel: &AtomicBool, deadline: Instant, max: usize, keep: &dyn Fn(&str) -> bool) -> (Vec<String>, Stop) {
     const SKIP: [&str; 17] = [
         ".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".hg", ".svn", ".next", ".nuxt", ".gradle", ".vs", ".idea", ".tox",
         ".mypy_cache", "AppData", "$RECYCLE.BIN",
@@ -4166,22 +4247,30 @@ fn walk_until(root: &Path, cancel: &AtomicBool) -> Vec<String> {
     let (mut out, mut stack) = (vec![], vec![PathBuf::new()]);
     while let Some(rel) = stack.pop() {
         if cancel.load(Relaxed) {
-            break;
+            return (out, Stop::Cancel);
+        }
+        if Instant::now() >= deadline {
+            return (out, Stop::Time);
         }
         for e in fs::read_dir(root.join(&rel)).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let p = rel.join(&name);
             match e.file_type() {
                 Ok(t) if t.is_dir() && !SKIP.contains(&name.as_str()) => stack.push(p),
-                Ok(t) if t.is_file() => out.push(p.to_string_lossy().replace('\\', "/")),
+                Ok(t) if t.is_file() => {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if keep(&s) {
+                        out.push(s);
+                        if out.len() >= max {
+                            return (out, Stop::Cap);
+                        }
+                    }
+                }
                 _ => {}
-            }
-            if out.len() > 200_000 {
-                return out;
             }
         }
     }
-    out
+    (out, Stop::Done)
 }
 
 /// rg-style glob: without a '/' it matches the file name, with one the
@@ -6059,6 +6148,35 @@ mod tests {
         assert!(out.ends_with("[7 more lines; narrow the pattern or path]") && out.lines().count() == 4, "{out}");
         assert_eq!(go("glob", json!({"pattern": "**/*.rs", "path": "g"}), &c), (true, "g/s/c.rs".into()));
         assert_eq!(go("glob", json!({"pattern": "*.nope", "path": "g"}), &c), (true, "no files match".into()));
+    }
+
+    #[test]
+    fn glob_is_bounded_and_interruptible() {
+        let c = ctx();
+        let d = c.cwd.join("gb");
+        fs::create_dir_all(d.join("many")).unwrap();
+        for n in 0..GLOB_CAP + 10 {
+            fs::write(d.join(format!("many/f{n}.txt")), "").unwrap();
+        }
+        // Small sets stay newest first.
+        fs::write(d.join("old.rs"), "").unwrap();
+        fs::write(d.join("new.rs"), "").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(d.join("old.rs")).unwrap().set_modified(old).unwrap();
+        assert_eq!(go("glob", json!({"pattern": "*.rs", "path": "gb"}), &c), (true, "gb/new.rs\ngb/old.rs".into()));
+        // Too many matches: stop at the cap, sort by path, say so.
+        let t = Instant::now();
+        let (ok, out) = go("glob", json!({"pattern": "**/*.txt", "path": "gb"}), &c);
+        assert!(ok && out.contains("stopped at 5000 matches") && out.ends_with("[sorted by path, not modification time]"), "{out}");
+        assert_eq!(out.lines().filter(|l| l.starts_with("gb/many/")).count(), 200);
+        // Interrupted: back at once with an error, no partial list.
+        let (ok, out) = run("glob", &json!({"pattern": "**/*", "path": "gb"}), &c, &AtomicBool::new(true), &|_| {});
+        assert!(!ok && out.contains("interrupted"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        let (found, stop) = walk_matching(&d, &AtomicBool::new(false), Instant::now(), 10, &|_| true);
+        assert!(found.is_empty() && stop == Stop::Time);
+        assert!(!go("glob", json!({"pattern": "*", "path": "gb/new.rs"}), &c).0);
+        assert!(list_workspace_files(&d, 50).len() == 50);
     }
 
     #[test]
