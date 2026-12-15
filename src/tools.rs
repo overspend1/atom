@@ -115,6 +115,8 @@ struct CheckpointStore {
     next_id: usize,
     pending: Option<(String, usize)>,
     entries: Vec<CheckpointEntry>,
+    /// Blobs known to be on disk in `dir`, so a save doesn't stat every earlier one.
+    written: HashSet<String>,
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -288,6 +290,7 @@ impl Ctx {
             cp.entries.clear();
             cp.next_id = 0;
             cp.dir = None;
+            cp.written.clear();
         }
         kill_session_jobs(self.session_id);
     }
@@ -302,6 +305,7 @@ impl Ctx {
     pub fn set_checkpoint_dir(&self, dir: PathBuf) {
         let mut store = self.checkpoints.lock().unwrap();
         store.dir = Some(dir.clone());
+        store.written.clear();
         if let Ok(text) = fs::read_to_string(dir.join("index.json")) {
             if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) {
                 let mut entries = Vec::new();
@@ -340,7 +344,7 @@ impl Ctx {
             }
         }
         if !store.entries.is_empty() {
-            save_checkpoints(&store);
+            save_checkpoints(&mut store);
         }
     }
 
@@ -375,7 +379,7 @@ impl Ctx {
         }
         if let Some(e) = s.entries.last_mut() {
             e.checks.push(format!("{} {}", if ok { "✓" } else { "✗" }, command.chars().take(120).collect::<String>()));
-            save_checkpoints(&s);
+            save_checkpoints(&mut s);
         }
     }
 
@@ -418,8 +422,10 @@ impl Ctx {
         store.pending = None;
         for entry in store.entries.split_off(pos) {
             cleanup_checkpoint_blobs(store.dir.as_deref(), entry.id);
+            let prefix = format!("{}-", entry.id);
+            store.written.retain(|n| !n.starts_with(&prefix));
         }
-        save_checkpoints(&store);
+        save_checkpoints(&mut store);
         Ok((target, restored))
     }
 
@@ -443,7 +449,7 @@ impl Ctx {
             }
         }
         if store.dir.is_some() && !store.entries.is_empty() {
-            save_checkpoints(&store);
+            save_checkpoints(&mut store);
         }
     }
 }
@@ -465,21 +471,24 @@ fn cleanup_checkpoint_blobs(dir: Option<&Path>, id: usize) {
     }
 }
 
-fn save_checkpoints(store: &CheckpointStore) {
+fn save_checkpoints(store: &mut CheckpointStore) {
     let Some(dir) = &store.dir else { return };
     if fs::create_dir_all(dir).is_err() {
         return;
     }
     let mut index = Vec::with_capacity(store.entries.len());
+    let written = &mut store.written;
     for e in &store.entries {
         let mut files_json = Vec::with_capacity(e.order.len());
         for (idx, path) in e.order.iter().enumerate() {
             let blob = match e.files.get(path).and_then(|o| o.as_ref()) {
                 Some(bytes) => {
                     let name = format!("{}-{idx}.bin", e.id);
-                    let blob_path = dir.join(&name);
-                    if !blob_path.exists() {
-                        let _ = crate::config::write_atomic(&blob_path, bytes);
+                    if !written.contains(&name) {
+                        let blob_path = dir.join(&name);
+                        if blob_path.exists() || crate::config::write_atomic(&blob_path, bytes).is_ok() {
+                            written.insert(name.clone());
+                        }
                     }
                     Value::String(name)
                 }
@@ -541,10 +550,29 @@ fn restore_checkpoint_entry(ctx: &Ctx, entry: &CheckpointEntry) -> Res<Vec<Strin
 /// pending checkpoint lazily). If `known_bytes` is provided, avoids re-reading disk.
 fn snapshot_path(ctx: &Ctx, p: &Path, known_bytes: Option<&[u8]>) {
     let mut store = ctx.checkpoints.lock().unwrap();
+    if snapshot_into(&mut store, p, known_bytes) {
+        save_checkpoints(&mut store);
+    }
+}
+
+/// Snapshot many paths with one index write (a per-file save made big trees quadratic).
+fn snapshot_paths(ctx: &Ctx, paths: impl Iterator<Item = PathBuf>) {
+    let mut store = ctx.checkpoints.lock().unwrap();
+    let mut changed = false;
+    for p in paths {
+        changed |= snapshot_into(&mut store, &p, None);
+    }
+    if changed {
+        save_checkpoints(&mut store);
+    }
+}
+
+/// Whether the store changed (the caller saves it).
+fn snapshot_into(store: &mut CheckpointStore, p: &Path, known_bytes: Option<&[u8]>) -> bool {
     if store.pending.is_none() {
-        let Some(entry) = store.entries.last() else { return };
+        let Some(entry) = store.entries.last() else { return false };
         if entry.files.contains_key(p) {
-            return;
+            return false;
         }
     }
     let orig = match known_bytes {
@@ -553,9 +581,9 @@ fn snapshot_path(ctx: &Ctx, p: &Path, known_bytes: Option<&[u8]>) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Ok(m) if m.is_file() => match fs::read(p) {
                 Ok(bytes) => Some(bytes),
-                Err(_) => return,
+                Err(_) => return false,
             },
-            _ => return,
+            _ => return false,
         },
     };
     if let Some((label, msg_index)) = store.pending.take() {
@@ -571,35 +599,57 @@ fn snapshot_path(ctx: &Ctx, p: &Path, known_bytes: Option<&[u8]>) {
             order: Vec::new(),
         });
     }
-    let Some(entry) = store.entries.last_mut() else { return };
+    let Some(entry) = store.entries.last_mut() else { return false };
     if entry.files.contains_key(p) {
-        return;
+        return false;
     }
     entry.order.push(p.to_path_buf());
     entry.files.insert(p.to_path_buf(), orig);
-    save_checkpoints(&store);
+    true
 }
 
-fn snapshot_tree(ctx: &Ctx, root: &Path) {
-    let Ok(m) = fs::symlink_metadata(root) else {
-        snapshot_path(ctx, root, None);
-        return;
-    };
-    if m.is_dir() {
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            for ent in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let ep = ent.path();
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(ep);
-                } else {
-                    snapshot_path(ctx, &ep, None);
-                }
+/// Past these a tree isn't snapshotted: every byte would sit in memory and in the
+/// session's checkpoint folder until /undo.
+const SNAP_MAX_FILES: usize = 2_000;
+const SNAP_MAX_BYTES: u64 = 64 << 20;
+
+/// Files of `root` relative to it ("" for `root` itself when it isn't a directory),
+/// or Err((files, bytes)) as soon as the tree is past the snapshot limits.
+fn tree_files(root: &Path) -> Result<Vec<PathBuf>, (usize, u64)> {
+    let Ok(m) = fs::symlink_metadata(root) else { return Ok(vec![PathBuf::new()]) };
+    if !m.is_dir() {
+        return if m.len() > SNAP_MAX_BYTES { Err((1, m.len())) } else { Ok(vec![PathBuf::new()]) };
+    }
+    let (mut out, mut bytes, mut stack) = (vec![], 0u64, vec![PathBuf::new()]);
+    while let Some(rel) = stack.pop() {
+        for ent in fs::read_dir(root.join(&rel)).into_iter().flatten().flatten() {
+            let next = rel.join(ent.file_name());
+            if ent.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(next);
+                continue;
+            }
+            bytes += ent.metadata().map_or(0, |m| m.len());
+            out.push(next);
+            if out.len() > SNAP_MAX_FILES || bytes > SNAP_MAX_BYTES {
+                return Err((out.len(), bytes));
             }
         }
-    } else {
-        snapshot_path(ctx, root, None);
     }
+    Ok(out)
+}
+
+fn not_checkpointed((n, bytes): (usize, u64), op: &str) -> String {
+    let what = if n > SNAP_MAX_FILES { format!("more than {SNAP_MAX_FILES} files") } else { format!("{} MB", bytes.div_ceil(1 << 20)) };
+    let undo = match op {
+        "delete" => "/undo can't bring it back",
+        "move" => "/undo won't move it back",
+        _ => "/undo won't remove the copy",
+    };
+    format!("[not checkpointed: {what} is too big to snapshot, so {undo}]")
+}
+
+fn under(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) }
 }
 
 /// Expand `~/`, resolve relative to `cwd`, and lexically normalize `.` and `..`
@@ -965,9 +1015,15 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
             let op = i["op"].as_str()?;
             let src = i["path"].as_str().unwrap_or("");
             let rec = if i["recursive"].as_bool() == Some(true) { " [recursive]" } else { "" };
+            // Said before approval: a tree past the snapshot limits can't be undone.
+            let big = match op {
+                "delete" | "move" | "copy" => tree_files(&path(ctx, src)).err().map(|b| format!("\n{}", not_checkpointed(b, op))),
+                _ => None,
+            };
+            let big = big.unwrap_or_default();
             match i["to"].as_str() {
-                Some(to) => Some(format!("{op} {src} -> {to}{rec}")),
-                None => Some(format!("{op} {src}{rec}")),
+                Some(to) => Some(format!("{op} {src} -> {to}{rec}{big}")),
+                None => Some(format!("{op} {src}{rec}{big}")),
             }
         }
         _ => None,
@@ -1292,48 +1348,18 @@ pub fn list_workspace_files(cwd: &Path, max: usize) -> Vec<String> {
         return Vec::new();
     }
     let read_cap = max.saturating_mul(4).max(10_000);
-    if let Ok(mut child) = Command::new("rg")
-        .args(["--files"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        let mut files = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if buf.ends_with(b"\n") {
-                            buf.pop();
-                            if buf.ends_with(b"\r") {
-                                buf.pop();
-                            }
-                        }
-                        let line = String::from_utf8_lossy(&buf);
-                        let clean = line.strip_prefix("./").unwrap_or(&line).replace('\\', "/");
-                        if !clean.is_empty() {
-                            files.push(clean);
-                            if files.len() >= read_cap {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+    // A home directory, C:\ or a network drive can take minutes to list: keep what came in time.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let never = AtomicBool::new(false);
+    let mut files = match Command::new("rg").args(["--files"]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            let (lines, _) = stream_lines(&mut child, read_cap, deadline, &never);
+            let _ = child.kill();
+            let _ = child.wait();
+            lines.into_iter().map(|l| l.strip_prefix("./").unwrap_or(&l).replace('\\', "/")).collect()
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        files.sort();
-        files.truncate(max);
-        return files;
-    }
-    let mut files = walk(cwd);
+        Err(_) => walk_matching(cwd, &never, deadline, read_cap, &|_| true).0,
+    };
     files.sort();
     files.truncate(max);
     files
@@ -1362,7 +1388,7 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
         "symbol" => symbol(i, ctx),
         "memory" => memory(i, ctx),
         "grep" => grep(i, ctx, cancel),
-        "glob" => glob(i, ctx),
+        "glob" => glob(i, ctx, cancel),
         "todo" => todo(i, ctx),
         "make_tool" => make_tool(i, ctx),
         n if crate::plugins::is_tool(n) => crate::plugins::session().tools.get(n)
@@ -2887,9 +2913,54 @@ fn no_prompts(c: &mut Command) {
     }
 }
 
+#[cfg(windows)]
+mod win32 {
+    pub type Handle = *mut core::ffi::c_void;
+    pub const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32]; // input, output, error
+    pub const HANDLE_FLAG_INHERIT: u32 = 1;
+    pub const FILE_TYPE_PIPE: u32 = 3;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetStdHandle(n: u32) -> Handle;
+        pub fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+        pub fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
+        pub fn GetFileType(h: Handle) -> u32;
+    }
+    pub fn std_handle(n: u32) -> Option<Handle> {
+        // SAFETY: GetStdHandle only reads the process's handle table.
+        let h = unsafe { GetStdHandle(n) };
+        (!h.is_null() && h as isize != -1).then_some(h)
+    }
+}
+
+/// Windows: when atom was started with pipes (`atom -p` from a script, `atom race`)
+/// its std handles are inheritable, and Rust spawns with bInheritHandles, so every
+/// long-lived grandchild (MSBuild nodes, servers) would hold the caller's pipe open
+/// and the caller never sees EOF. Stdio::inherit still works: std duplicates the
+/// handle as inheritable for that one child.
+#[cfg(windows)]
+pub fn no_inherit_std_handles() {
+    for n in win32::STD_HANDLES {
+        if let Some(h) = win32::std_handle(n) {
+            // SAFETY: a valid handle from GetStdHandle; failure (old console handles) is harmless.
+            unsafe { win32::SetHandleInformation(h, win32::HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
+/// Windows: whether stdin is a pipe rather than a console, as in Git Bash's mintty
+/// without ConPTY: the TUI would draw but never get a key.
+#[cfg(windows)]
+pub fn stdin_is_pipe_not_console() -> bool {
+    let Some(h) = win32::std_handle(win32::STD_HANDLES[0]) else { return false };
+    let mut mode = 0u32;
+    // SAFETY: a valid handle and a valid out pointer.
+    unsafe { win32::GetConsoleMode(h, &mut mode) == 0 && win32::GetFileType(h) == win32::FILE_TYPE_PIPE }
+}
+
 /// Own session with no terminal (Windows: own process group, no console
 /// window), so nothing can grab atom's screen or block on it.
-fn detach(c: &mut Command) {
+pub(crate) fn detach(c: &mut Command) {
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -2908,7 +2979,7 @@ fn detach(c: &mut Command) {
 }
 
 /// Kill a process and everything it started.
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     let pid = pid.to_string();
     if cfg!(windows) {
         let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -4085,7 +4156,82 @@ fn grep(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
     Ok(cap(out, ctx))
 }
 
-fn glob(i: &Value, ctx: &Ctx) -> Res<String> {
+/// glob stops after this many matches, or after the budget, with what it has.
+const GLOB_CAP: usize = 5_000;
+const GLOB_BUDGET: Duration = Duration::from_secs(15);
+/// Above this many matches mtime sorting means a stat per file (slow on NTFS and
+/// network drives), so the list is sorted by path instead.
+const GLOB_STAT_MAX: usize = 1_000;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stop {
+    Done,
+    Cap,
+    Time,
+    Cancel,
+}
+
+/// Lines of a child's stdout until EOF, `max` lines, the deadline or cancel;
+/// kills the child when stopping early. The caller waits on it.
+fn stream_lines(child: &mut std::process::Child, max: usize, deadline: Instant, cancel: &AtomicBool) -> (Vec<String>, Stop) {
+    let Some(stdout) = child.stdout.take() else { return (vec![], Stop::Done) };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                        buf.pop();
+                    }
+                    if !buf.is_empty() && tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut lines = vec![];
+    let stop = loop {
+        if cancel.load(Relaxed) {
+            break Stop::Cancel;
+        }
+        if lines.len() >= max {
+            break Stop::Cap;
+        }
+        if Instant::now() >= deadline {
+            break Stop::Time;
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(l) => lines.push(l),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Stop::Done,
+        }
+    };
+    if stop != Stop::Done {
+        let _ = child.kill();
+    }
+    (lines, stop)
+}
+
+/// First 4 KB of a child's stderr; the rest is drained so the child can't block on a full pipe
+/// (rg over a home directory or C:\ writes an error per unreadable folder).
+fn drain_stderr(child: &mut std::process::Child) -> thread::JoinHandle<String> {
+    let stderr = child.stderr.take();
+    thread::spawn(move || {
+        let mut head = Vec::new();
+        if let Some(mut e) = stderr {
+            let _ = e.by_ref().take(4096).read_to_end(&mut head);
+            let _ = std::io::copy(&mut e, &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    })
+}
+
+fn glob(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
     let raw_pat = arg(i, "pattern")?;
     let root = rel_path(ctx, i["path"].as_str().unwrap_or("."));
     let base = normalize_path(&ctx.cwd, i["path"].as_str().unwrap_or("."));
@@ -4101,64 +4247,100 @@ fn glob(i: &Value, ctx: &Ctx) -> Res<String> {
         let p = p.strip_prefix("./").unwrap_or(&p).replace('\\', "/");
         if root == Path::new(".") { p } else { format!("{}/{p}", root_str.trim_end_matches('/')) }
     };
+    if !base.is_dir() {
+        return Err(format!("glob: {} is not a directory", base.display()));
+    }
+    let deadline = Instant::now() + GLOB_BUDGET;
     let mut rg = Command::new("rg");
-    rg.args(["--files", "-g", pat]).current_dir(&base).stdin(Stdio::null());
-    match rg.output() {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let paths: Vec<String> = stdout
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(|l| prefix_rel(l.to_string()))
-                .collect();
-            if paths.is_empty() && o.status.code() == Some(2) {
-                return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    rg.args(["--files", "-g", pat]).current_dir(&base).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (paths, stop) = match rg.spawn() {
+        Ok(mut child) => {
+            let err = drain_stderr(&mut child);
+            let (lines, stop) = stream_lines(&mut child, GLOB_CAP, deadline, cancel);
+            let status = child.wait().map_err(|e| format!("glob: {e}"))?;
+            let err = err.join().unwrap_or_default();
+            if lines.is_empty() && stop == Stop::Done && status.code() == Some(2) {
+                return Err(err.trim().to_string());
             }
-            Ok(sorted_files(paths, ctx))
+            (lines.into_iter().map(prefix_rel).collect::<Vec<_>>(), stop)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Portable non-rg fallback on both Unix and Windows: uses walk() so .git/target/node_modules are skipped.
-            let paths: Vec<String> = walk(&base)
-                .into_iter()
-                .filter(|p| glob_match(pat, p))
-                .map(prefix_rel)
-                .collect();
-            Ok(sorted_files(paths, ctx))
+            let (found, stop) = walk_matching(&base, cancel, deadline, GLOB_CAP, &|p| glob_match(pat, p));
+            (found.into_iter().map(prefix_rel).collect(), stop)
         }
-        Err(e) => Err(format!("glob: {e}")),
+        Err(e) => return Err(format!("glob: {e}")),
+    };
+    if stop == Stop::Cancel {
+        return Err("glob: interrupted by the user".into());
     }
+    Ok(sorted_files(paths, stop, deadline, cancel, ctx))
 }
 
-/// Newest first, capped at 200.
-fn sorted_files(paths: Vec<String>, ctx: &Ctx) -> String {
-    let mut files: Vec<(SystemTime, String)> = paths
-        .into_iter()
-        .map(|l| {
-            let t = fs::metadata(ctx.cwd.join(&l)).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            (t, l)
-        })
-        .collect();
-    if files.is_empty() {
-        return "no files match".into();
+/// Newest first, capped at 200; a big or partial list is sorted by path and says so.
+fn sorted_files(paths: Vec<String>, stop: Stop, deadline: Instant, cancel: &AtomicBool, ctx: &Ctx) -> String {
+    let total = paths.len();
+    if total == 0 {
+        return match stop {
+            Stop::Time => format!("no files matched within {} s; narrow the pattern or path", GLOB_BUDGET.as_secs()),
+            _ => "no files match".into(),
+        };
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let total = files.len();
-    let mut out: Vec<String> = files.into_iter().take(200).map(|f| f.1).collect();
+    let mut by_time = None;
+    if total <= GLOB_STAT_MAX {
+        let mut files = Vec::with_capacity(total);
+        for l in &paths {
+            if cancel.load(Relaxed) || Instant::now() >= deadline {
+                break;
+            }
+            let t = fs::metadata(ctx.cwd.join(l)).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((t, l.clone()));
+        }
+        if files.len() == total {
+            files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            by_time = Some(files.into_iter().map(|f| f.1).collect::<Vec<_>>());
+        }
+    }
+    let sorted_by_time = by_time.is_some();
+    let mut files = by_time.unwrap_or_else(|| {
+        let mut p = paths;
+        p.sort();
+        p
+    });
+    files.truncate(200);
+    let mut out = files.join("\n");
     if total > 200 {
-        out.push(format!("[{} more files]", total - 200));
+        let more = total - 200;
+        if stop == Stop::Cap {
+            let _ = write!(out, "\n[{more}+ more files; stopped at {GLOB_CAP} matches, narrow the pattern or path]");
+        } else {
+            let _ = write!(out, "\n[{more} more files]");
+        }
     }
-    cap(out.join("\n"), ctx)
+    if stop == Stop::Time {
+        let _ = write!(out, "\n[search stopped after {} s, results are partial; narrow the pattern or path]", GLOB_BUDGET.as_secs());
+    }
+    if !sorted_by_time {
+        out.push_str("\n[sorted by path, not modification time]");
+    }
+    cap(out, ctx)
 }
 
 /// Files under `root` (relative, '/'-separated), skipping VCS and build
 /// directories: the search and listing for machines without ripgrep.
+#[cfg(test)]
 fn walk(root: &Path) -> Vec<String> {
     walk_until(root, &AtomicBool::new(false))
 }
 
-/// Without ripgrep there's no .gitignore: skip the usual heavy folders (and, when
-/// started in a Windows profile, AppData), and stop when interrupted.
 fn walk_until(root: &Path, cancel: &AtomicBool) -> Vec<String> {
+    walk_matching(root, cancel, Instant::now() + Duration::from_secs(86_400), 200_000, &|_| true).0
+}
+
+/// Without ripgrep there's no .gitignore: skip the usual heavy folders (and, when
+/// started in a Windows profile, AppData), and stop when interrupted, at the deadline
+/// or after `max` kept files. Symlinks aren't followed, so link loops can't trap it.
+fn walk_matching(root: &Path, cancel: &AtomicBool, deadline: Instant, max: usize, keep: &dyn Fn(&str) -> bool) -> (Vec<String>, Stop) {
     const SKIP: [&str; 17] = [
         ".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".hg", ".svn", ".next", ".nuxt", ".gradle", ".vs", ".idea", ".tox",
         ".mypy_cache", "AppData", "$RECYCLE.BIN",
@@ -4166,22 +4348,30 @@ fn walk_until(root: &Path, cancel: &AtomicBool) -> Vec<String> {
     let (mut out, mut stack) = (vec![], vec![PathBuf::new()]);
     while let Some(rel) = stack.pop() {
         if cancel.load(Relaxed) {
-            break;
+            return (out, Stop::Cancel);
+        }
+        if Instant::now() >= deadline {
+            return (out, Stop::Time);
         }
         for e in fs::read_dir(root.join(&rel)).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let p = rel.join(&name);
             match e.file_type() {
                 Ok(t) if t.is_dir() && !SKIP.contains(&name.as_str()) => stack.push(p),
-                Ok(t) if t.is_file() => out.push(p.to_string_lossy().replace('\\', "/")),
+                Ok(t) if t.is_file() => {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if keep(&s) {
+                        out.push(s);
+                        if out.len() >= max {
+                            return (out, Stop::Cap);
+                        }
+                    }
+                }
                 _ => {}
-            }
-            if out.len() > 200_000 {
-                return out;
             }
         }
     }
-    out
+    (out, Stop::Done)
 }
 
 /// rg-style glob: without a '/' it matches the file name, with one the
@@ -5311,6 +5501,21 @@ fn canonical_for_check(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Rename to a name differing only in case. Where a direct rename keeps the
+/// old case, go through a temporary name.
+fn rename_case(p: &Path, t: &Path) -> std::io::Result<()> {
+    fs::rename(p, t)?;
+    let (Some(dir), Some(want)) = (t.parent(), t.file_name()) else { return Ok(()) };
+    let lower = want.to_string_lossy().to_lowercase();
+    let on_disk = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().to_lowercase() == lower);
+    if on_disk.is_none_or(|n| n == want) {
+        return Ok(());
+    }
+    let tmp = t.with_file_name(format!(".atom-rename-{}-{}", std::process::id(), want.to_string_lossy()));
+    fs::rename(t, &tmp)?;
+    fs::rename(&tmp, t)
+}
+
 /// Copy a file, symlink or directory tree.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Res<()> {
     let m = fs::symlink_metadata(from).map_err(|e| ioerr(from, e))?;
@@ -5333,28 +5538,6 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Res<()> {
     }
 }
 
-fn snapshot_dest_for_tree(ctx: &Ctx, src: &Path, dst: &Path) {
-    let Ok(m) = fs::symlink_metadata(src) else {
-        snapshot_path(ctx, dst, None);
-        return;
-    };
-    if m.is_dir() {
-        let mut stack = vec![PathBuf::new()];
-        while let Some(rel) = stack.pop() {
-            for ent in fs::read_dir(src.join(&rel)).into_iter().flatten().flatten() {
-                let next_rel = rel.join(ent.file_name());
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(next_rel);
-                } else {
-                    snapshot_path(ctx, &dst.join(&next_rel), None);
-                }
-            }
-        }
-    } else {
-        snapshot_path(ctx, dst, None);
-    }
-}
-
 fn files(i: &Value, ctx: &Ctx) -> Res<String> {
     let op = arg(i, "op")?;
     let p = path(ctx, arg(i, "path")?);
@@ -5369,12 +5552,18 @@ fn files(i: &Value, ctx: &Ctx) -> Res<String> {
             if is_dir(&p) && !rec {
                 return Err(format!("{} is a directory; set recursive: true to delete it", p.display()));
             }
-            snapshot_tree(ctx, &p);
+            let note = match tree_files(&p) {
+                Ok(list) => {
+                    snapshot_paths(ctx, list.iter().map(|r| under(&p, r)));
+                    String::new()
+                }
+                Err(big) => format!("\n{}", not_checkpointed(big, op)),
+            };
             let r = if is_dir(&p) { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
             r.map_err(|e| ioerr(&p, e))?;
             invalidate_path(ctx, &p);
             crate::repomap::invalidate(&ctx.cwd);
-            Ok(format!("deleted {}", p.display()))
+            Ok(format!("deleted {}{note}", p.display()))
         }
         "move" | "copy" => {
             let t = path(ctx, arg(i, "to")?);
@@ -5383,16 +5572,29 @@ fn files(i: &Value, ctx: &Ctx) -> Res<String> {
             }
             let cp = canonical_for_check(&p);
             let ct = canonical_for_check(&t);
+            // Foo.rs -> foo.rs on a case-insensitive disk (Windows, macOS): one file, but a real rename.
+            if op == "move" && cp == ct && p != t && p.to_string_lossy().to_lowercase() == t.to_string_lossy().to_lowercase() {
+                rename_case(&p, &t).map_err(|e| ioerr(&p, e))?;
+                invalidate_path(ctx, &p);
+                invalidate_path(ctx, &t);
+                crate::repomap::invalidate(&ctx.cwd);
+                return Ok(format!("moved {} to {} (a case-only rename: /undo won't revert it)", p.display(), t.display()));
+            }
             if is_dir(&p) && (ct == cp || ct.starts_with(&cp)) {
                 return Err(format!("can't {op} {} into itself", p.display()));
             }
             if !is_dir(&p) && cp == ct {
                 return Err(format!("source and destination are the same path: {}", p.display()));
             }
-            if op == "move" {
-                snapshot_tree(ctx, &p);
-            }
-            snapshot_dest_for_tree(ctx, &p, &t);
+            // One pass over the source tree: its files, and where they land.
+            let note = match tree_files(&p) {
+                Ok(list) => {
+                    let src = list.iter().map(|r| under(&p, r)).filter(|_| op == "move");
+                    snapshot_paths(ctx, src.chain(list.iter().map(|r| under(&t, r))));
+                    String::new()
+                }
+                Err(big) => format!("\n{}", not_checkpointed(big, op)),
+            };
             if let Some(d) = t.parent() {
                 fs::create_dir_all(d).map_err(|e| ioerr(d, e))?;
             }
@@ -5409,7 +5611,7 @@ fn files(i: &Value, ctx: &Ctx) -> Res<String> {
             invalidate_path(ctx, &p);
             invalidate_path(ctx, &t);
             crate::repomap::invalidate(&ctx.cwd);
-            Ok(format!("{}{} {} to {}", op, if op == "move" { "d" } else { "ied" }, p.display(), t.display()))
+            Ok(format!("{}{} {} to {}{note}", op, if op == "move" { "d" } else { "ied" }, p.display(), t.display()))
         }
         _ => Err(format!("unknown op `{op}`; use move, copy, delete or mkdir")),
     }
@@ -6059,6 +6261,35 @@ mod tests {
         assert!(out.ends_with("[7 more lines; narrow the pattern or path]") && out.lines().count() == 4, "{out}");
         assert_eq!(go("glob", json!({"pattern": "**/*.rs", "path": "g"}), &c), (true, "g/s/c.rs".into()));
         assert_eq!(go("glob", json!({"pattern": "*.nope", "path": "g"}), &c), (true, "no files match".into()));
+    }
+
+    #[test]
+    fn glob_is_bounded_and_interruptible() {
+        let c = ctx();
+        let d = c.cwd.join("gb");
+        fs::create_dir_all(d.join("many")).unwrap();
+        for n in 0..GLOB_CAP + 10 {
+            fs::write(d.join(format!("many/f{n}.txt")), "").unwrap();
+        }
+        // Small sets stay newest first.
+        fs::write(d.join("old.rs"), "").unwrap();
+        fs::write(d.join("new.rs"), "").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(d.join("old.rs")).unwrap().set_modified(old).unwrap();
+        assert_eq!(go("glob", json!({"pattern": "*.rs", "path": "gb"}), &c), (true, "gb/new.rs\ngb/old.rs".into()));
+        // Too many matches: stop at the cap, sort by path, say so.
+        let t = Instant::now();
+        let (ok, out) = go("glob", json!({"pattern": "**/*.txt", "path": "gb"}), &c);
+        assert!(ok && out.contains("stopped at 5000 matches") && out.ends_with("[sorted by path, not modification time]"), "{out}");
+        assert_eq!(out.lines().filter(|l| l.starts_with("gb/many/")).count(), 200);
+        // Interrupted: back at once with an error, no partial list.
+        let (ok, out) = run("glob", &json!({"pattern": "**/*", "path": "gb"}), &c, &AtomicBool::new(true), &|_| {});
+        assert!(!ok && out.contains("interrupted"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        let (found, stop) = walk_matching(&d, &AtomicBool::new(false), Instant::now(), 10, &|_| true);
+        assert!(found.is_empty() && stop == Stop::Time);
+        assert!(!go("glob", json!({"pattern": "*", "path": "gb/new.rs"}), &c).0);
+        assert!(list_workspace_files(&d, 50).len() == 50);
     }
 
     #[test]
@@ -6751,6 +6982,56 @@ print(sorted(v.strip() for v in r.values()))
         go("write", json!({"path": "dup.txt", "content": "foo alpha\nbar\nfoo beta\nbaz\nfoo gamma\n"}), &c);
         let (ok, err) = go("edit", json!({"path": "dup.txt", "old_string": "foo", "new_string": "qux"}), &c);
         assert!(!ok && err.contains("3 times") && err.contains("line 1: foo alpha") && err.contains("line 3: foo beta") && err.contains("line 5: foo gamma"), "{err}");
+    }
+
+    #[test]
+    fn tree_delete_and_move_checkpoint_in_one_pass() {
+        let c = ctx();
+        c.set_checkpoint_dir(c.cwd.join(".cp"));
+        for n in 0..300 {
+            fs::create_dir_all(c.cwd.join(format!("t/d{}", n % 7))).unwrap();
+            fs::write(c.cwd.join(format!("t/d{}/f{n}", n % 7)), format!("{n}")).unwrap();
+        }
+        c.begin_checkpoint("move", 0);
+        let (ok, out) = go("files", json!({"op": "move", "path": "t", "to": "u"}), &c);
+        assert!(ok && !out.contains("not checkpointed"), "{out}");
+        c.begin_checkpoint("delete", 1);
+        let t = Instant::now();
+        assert!(go("files", json!({"op": "delete", "path": "u", "recursive": true}), &c).0);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(c.checkpoints().last().unwrap().files.len(), 300);
+        c.undo_last().unwrap();
+        c.undo_last().unwrap();
+        assert_eq!(fs::read_to_string(c.cwd.join("t/d3/f10")).unwrap(), "10");
+        assert!(walk(&c.cwd.join("u")).is_empty());
+        // Past the limits: done, but said to be beyond /undo (before approval too).
+        for n in 0..=SNAP_MAX_FILES {
+            fs::create_dir_all(c.cwd.join("big")).unwrap();
+            fs::write(c.cwd.join(format!("big/{n}")), "").unwrap();
+        }
+        let i = json!({"op": "delete", "path": "big", "recursive": true});
+        assert!(preview("files", &i, &c).unwrap().contains("can't bring it back"));
+        c.begin_checkpoint("big", 2);
+        let (ok, out) = go("files", i, &c);
+        assert!(ok && out.contains("[not checkpointed: more than 2000 files"), "{out}");
+        assert!(!c.cwd.join("big").exists() && c.checkpoints().is_empty());
+    }
+
+    #[test]
+    fn case_only_rename() {
+        let c = ctx();
+        go("write", json!({"path": "cr/Foo.rs", "content": "x"}), &c);
+        let (ok, out) = go("files", json!({"op": "move", "path": "cr/Foo.rs", "to": "cr/foo.rs"}), &c);
+        assert!(ok, "{out}");
+        let names = |d: &str| {
+            let mut v: Vec<_> = fs::read_dir(c.cwd.join(d)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names("cr"), ["foo.rs"]);
+        fs::create_dir_all(c.cwd.join("cr/Dir")).unwrap();
+        rename_case(&c.cwd.join("cr/Dir"), &c.cwd.join("cr/dir")).unwrap();
+        assert_eq!(names("cr"), ["dir", "foo.rs"]);
     }
 
     #[test]

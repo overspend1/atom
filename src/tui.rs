@@ -581,6 +581,12 @@ enum Msg {
 }
 
 pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
+    #[cfg(windows)]
+    if crate::tools::stdin_is_pipe_not_console() {
+        return Err("stdin isn't a console, so the interactive mode can't read keys (Git Bash/mintty without ConPTY?). \
+Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\"` works anywhere."
+            .into());
+    }
     let auto = Arc::new(AtomicBool::new(yolo));
     let cancel = Arc::new(AtomicBool::new(false));
     let mut agent = Agent::new(cfg, resume, auto.clone(), cancel.clone())?;
