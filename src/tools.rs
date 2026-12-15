@@ -6877,7 +6877,8 @@ print(sorted(v.strip() for v in r.values()))
         let t = Instant::now();
         let (ok, out2) = go("job", json!({"id": id}), &c);
         assert!(ok, "{out2}");
-        assert!(t.elapsed() < Duration::from_secs(2), "job check blocked for {:?}", t.elapsed());
+        // Far below the job's 30 s, with room for emulated CPUs (qemu-user in CI).
+        assert!(t.elapsed() < Duration::from_secs(10), "job check blocked for {:?}", t.elapsed());
         assert!(out2.contains("running"), "{out2}");
         assert!(out2.contains("first"), "already-printed output must come back: {out2}");
         // Nothing new since the last check is said in as many words.
@@ -6886,7 +6887,7 @@ print(sorted(v.strip() for v in r.values()))
         // And killing it doesn't wait for it to exit either.
         let t = Instant::now();
         let (ok, out4) = go("job", json!({"id": id, "kill": true}), &c);
-        assert!(ok && t.elapsed() < Duration::from_secs(5), "{out4} ({:?})", t.elapsed());
+        assert!(ok && t.elapsed() < Duration::from_secs(10), "{out4} ({:?})", t.elapsed());
     }
 
     #[test]
@@ -6998,7 +6999,8 @@ print(sorted(v.strip() for v in r.values()))
         c.begin_checkpoint("delete", 1);
         let t = Instant::now();
         assert!(go("files", json!({"op": "delete", "path": "u", "recursive": true}), &c).0);
-        assert!(t.elapsed() < Duration::from_secs(5));
+        // Generous: Windows Defender scanning 300 new files can take seconds on CI runners.
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
         assert_eq!(c.checkpoints().last().unwrap().files.len(), 300);
         c.undo_last().unwrap();
         c.undo_last().unwrap();
