@@ -85,6 +85,17 @@ impl Request {
         }
     }
 }
+/// TLS roots: on Windows and macOS the OS store, so roots a company adds for TLS
+/// inspection work. Elsewhere the bundled Mozilla roots: a static musl binary may run
+/// where there's no system store at all (SSL_CERT_FILE isn't read either way).
+pub fn tls() -> ureq::tls::TlsConfig {
+    #[cfg(any(windows, target_os = "macos"))]
+    let roots = ureq::tls::RootCerts::PlatformVerifier;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let roots = ureq::tls::RootCerts::WebPki;
+    ureq::tls::TlsConfig::builder().root_certs(roots).build()
+}
+
 /// ALL_PROXY / HTTPS_PROXY / HTTP_PROXY (and lowercase) with NO_PROXY, as curl reads
 /// them. SOCKS needs a ureq feature (and winapi) we don't build: such a proxy is skipped,
 /// connecting directly as before.
@@ -166,6 +177,13 @@ mod tests {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
         });
         assert_eq!(c.get(&url).call().unwrap().into_string().unwrap(), "ok");
+    }
+
+    #[test]
+    #[ignore = "hits the network"]
+    fn tls_with_the_platform_roots() {
+        let r = crate::api::shared_http().get("https://www.google.com/generate_204").call().unwrap();
+        assert_eq!(r.status(), 204);
     }
 
     #[test]

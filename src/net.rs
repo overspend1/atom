@@ -17,6 +17,7 @@ fn http() -> &'static crate::http::Client {
     A.get_or_init(|| {
         crate::http::Client::new(ureq::Agent::config_builder()
             .proxy(crate::http::env_proxy())
+            .tls_config(crate::http::tls())
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(30)))
