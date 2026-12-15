@@ -115,6 +115,8 @@ struct CheckpointStore {
     next_id: usize,
     pending: Option<(String, usize)>,
     entries: Vec<CheckpointEntry>,
+    /// Blobs known to be on disk in `dir`, so a save doesn't stat every earlier one.
+    written: HashSet<String>,
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -288,6 +290,7 @@ impl Ctx {
             cp.entries.clear();
             cp.next_id = 0;
             cp.dir = None;
+            cp.written.clear();
         }
         kill_session_jobs(self.session_id);
     }
@@ -302,6 +305,7 @@ impl Ctx {
     pub fn set_checkpoint_dir(&self, dir: PathBuf) {
         let mut store = self.checkpoints.lock().unwrap();
         store.dir = Some(dir.clone());
+        store.written.clear();
         if let Ok(text) = fs::read_to_string(dir.join("index.json")) {
             if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) {
                 let mut entries = Vec::new();
@@ -340,7 +344,7 @@ impl Ctx {
             }
         }
         if !store.entries.is_empty() {
-            save_checkpoints(&store);
+            save_checkpoints(&mut store);
         }
     }
 
@@ -375,7 +379,7 @@ impl Ctx {
         }
         if let Some(e) = s.entries.last_mut() {
             e.checks.push(format!("{} {}", if ok { "✓" } else { "✗" }, command.chars().take(120).collect::<String>()));
-            save_checkpoints(&s);
+            save_checkpoints(&mut s);
         }
     }
 
@@ -418,8 +422,10 @@ impl Ctx {
         store.pending = None;
         for entry in store.entries.split_off(pos) {
             cleanup_checkpoint_blobs(store.dir.as_deref(), entry.id);
+            let prefix = format!("{}-", entry.id);
+            store.written.retain(|n| !n.starts_with(&prefix));
         }
-        save_checkpoints(&store);
+        save_checkpoints(&mut store);
         Ok((target, restored))
     }
 
@@ -443,7 +449,7 @@ impl Ctx {
             }
         }
         if store.dir.is_some() && !store.entries.is_empty() {
-            save_checkpoints(&store);
+            save_checkpoints(&mut store);
         }
     }
 }
@@ -465,21 +471,24 @@ fn cleanup_checkpoint_blobs(dir: Option<&Path>, id: usize) {
     }
 }
 
-fn save_checkpoints(store: &CheckpointStore) {
+fn save_checkpoints(store: &mut CheckpointStore) {
     let Some(dir) = &store.dir else { return };
     if fs::create_dir_all(dir).is_err() {
         return;
     }
     let mut index = Vec::with_capacity(store.entries.len());
+    let written = &mut store.written;
     for e in &store.entries {
         let mut files_json = Vec::with_capacity(e.order.len());
         for (idx, path) in e.order.iter().enumerate() {
             let blob = match e.files.get(path).and_then(|o| o.as_ref()) {
                 Some(bytes) => {
                     let name = format!("{}-{idx}.bin", e.id);
-                    let blob_path = dir.join(&name);
-                    if !blob_path.exists() {
-                        let _ = crate::config::write_atomic(&blob_path, bytes);
+                    if !written.contains(&name) {
+                        let blob_path = dir.join(&name);
+                        if blob_path.exists() || crate::config::write_atomic(&blob_path, bytes).is_ok() {
+                            written.insert(name.clone());
+                        }
                     }
                     Value::String(name)
                 }
@@ -541,10 +550,29 @@ fn restore_checkpoint_entry(ctx: &Ctx, entry: &CheckpointEntry) -> Res<Vec<Strin
 /// pending checkpoint lazily). If `known_bytes` is provided, avoids re-reading disk.
 fn snapshot_path(ctx: &Ctx, p: &Path, known_bytes: Option<&[u8]>) {
     let mut store = ctx.checkpoints.lock().unwrap();
+    if snapshot_into(&mut store, p, known_bytes) {
+        save_checkpoints(&mut store);
+    }
+}
+
+/// Snapshot many paths with one index write (a per-file save made big trees quadratic).
+fn snapshot_paths(ctx: &Ctx, paths: impl Iterator<Item = PathBuf>) {
+    let mut store = ctx.checkpoints.lock().unwrap();
+    let mut changed = false;
+    for p in paths {
+        changed |= snapshot_into(&mut store, &p, None);
+    }
+    if changed {
+        save_checkpoints(&mut store);
+    }
+}
+
+/// Whether the store changed (the caller saves it).
+fn snapshot_into(store: &mut CheckpointStore, p: &Path, known_bytes: Option<&[u8]>) -> bool {
     if store.pending.is_none() {
-        let Some(entry) = store.entries.last() else { return };
+        let Some(entry) = store.entries.last() else { return false };
         if entry.files.contains_key(p) {
-            return;
+            return false;
         }
     }
     let orig = match known_bytes {
@@ -553,9 +581,9 @@ fn snapshot_path(ctx: &Ctx, p: &Path, known_bytes: Option<&[u8]>) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Ok(m) if m.is_file() => match fs::read(p) {
                 Ok(bytes) => Some(bytes),
-                Err(_) => return,
+                Err(_) => return false,
             },
-            _ => return,
+            _ => return false,
         },
     };
     if let Some((label, msg_index)) = store.pending.take() {
@@ -571,35 +599,57 @@ fn snapshot_path(ctx: &Ctx, p: &Path, known_bytes: Option<&[u8]>) {
             order: Vec::new(),
         });
     }
-    let Some(entry) = store.entries.last_mut() else { return };
+    let Some(entry) = store.entries.last_mut() else { return false };
     if entry.files.contains_key(p) {
-        return;
+        return false;
     }
     entry.order.push(p.to_path_buf());
     entry.files.insert(p.to_path_buf(), orig);
-    save_checkpoints(&store);
+    true
 }
 
-fn snapshot_tree(ctx: &Ctx, root: &Path) {
-    let Ok(m) = fs::symlink_metadata(root) else {
-        snapshot_path(ctx, root, None);
-        return;
-    };
-    if m.is_dir() {
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            for ent in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let ep = ent.path();
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(ep);
-                } else {
-                    snapshot_path(ctx, &ep, None);
-                }
+/// Past these a tree isn't snapshotted: every byte would sit in memory and in the
+/// session's checkpoint folder until /undo.
+const SNAP_MAX_FILES: usize = 2_000;
+const SNAP_MAX_BYTES: u64 = 64 << 20;
+
+/// Files of `root` relative to it ("" for `root` itself when it isn't a directory),
+/// or Err((files, bytes)) as soon as the tree is past the snapshot limits.
+fn tree_files(root: &Path) -> Result<Vec<PathBuf>, (usize, u64)> {
+    let Ok(m) = fs::symlink_metadata(root) else { return Ok(vec![PathBuf::new()]) };
+    if !m.is_dir() {
+        return if m.len() > SNAP_MAX_BYTES { Err((1, m.len())) } else { Ok(vec![PathBuf::new()]) };
+    }
+    let (mut out, mut bytes, mut stack) = (vec![], 0u64, vec![PathBuf::new()]);
+    while let Some(rel) = stack.pop() {
+        for ent in fs::read_dir(root.join(&rel)).into_iter().flatten().flatten() {
+            let next = rel.join(ent.file_name());
+            if ent.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(next);
+                continue;
+            }
+            bytes += ent.metadata().map_or(0, |m| m.len());
+            out.push(next);
+            if out.len() > SNAP_MAX_FILES || bytes > SNAP_MAX_BYTES {
+                return Err((out.len(), bytes));
             }
         }
-    } else {
-        snapshot_path(ctx, root, None);
     }
+    Ok(out)
+}
+
+fn not_checkpointed((n, bytes): (usize, u64), op: &str) -> String {
+    let what = if n > SNAP_MAX_FILES { format!("more than {SNAP_MAX_FILES} files") } else { format!("{} MB", bytes.div_ceil(1 << 20)) };
+    let undo = match op {
+        "delete" => "/undo can't bring it back",
+        "move" => "/undo won't move it back",
+        _ => "/undo won't remove the copy",
+    };
+    format!("[not checkpointed: {what} is too big to snapshot, so {undo}]")
+}
+
+fn under(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) }
 }
 
 /// Expand `~/`, resolve relative to `cwd`, and lexically normalize `.` and `..`
@@ -965,9 +1015,15 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
             let op = i["op"].as_str()?;
             let src = i["path"].as_str().unwrap_or("");
             let rec = if i["recursive"].as_bool() == Some(true) { " [recursive]" } else { "" };
+            // Said before approval: a tree past the snapshot limits can't be undone.
+            let big = match op {
+                "delete" | "move" | "copy" => tree_files(&path(ctx, src)).err().map(|b| format!("\n{}", not_checkpointed(b, op))),
+                _ => None,
+            };
+            let big = big.unwrap_or_default();
             match i["to"].as_str() {
-                Some(to) => Some(format!("{op} {src} -> {to}{rec}")),
-                None => Some(format!("{op} {src}{rec}")),
+                Some(to) => Some(format!("{op} {src} -> {to}{rec}{big}")),
+                None => Some(format!("{op} {src}{rec}{big}")),
             }
         }
         _ => None,
@@ -5400,6 +5456,21 @@ fn canonical_for_check(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Rename to a name differing only in case. Where a direct rename keeps the
+/// old case, go through a temporary name.
+fn rename_case(p: &Path, t: &Path) -> std::io::Result<()> {
+    fs::rename(p, t)?;
+    let (Some(dir), Some(want)) = (t.parent(), t.file_name()) else { return Ok(()) };
+    let lower = want.to_string_lossy().to_lowercase();
+    let on_disk = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().to_lowercase() == lower);
+    if on_disk.is_none_or(|n| n == want) {
+        return Ok(());
+    }
+    let tmp = t.with_file_name(format!(".atom-rename-{}-{}", std::process::id(), want.to_string_lossy()));
+    fs::rename(t, &tmp)?;
+    fs::rename(&tmp, t)
+}
+
 /// Copy a file, symlink or directory tree.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Res<()> {
     let m = fs::symlink_metadata(from).map_err(|e| ioerr(from, e))?;
@@ -5422,28 +5493,6 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Res<()> {
     }
 }
 
-fn snapshot_dest_for_tree(ctx: &Ctx, src: &Path, dst: &Path) {
-    let Ok(m) = fs::symlink_metadata(src) else {
-        snapshot_path(ctx, dst, None);
-        return;
-    };
-    if m.is_dir() {
-        let mut stack = vec![PathBuf::new()];
-        while let Some(rel) = stack.pop() {
-            for ent in fs::read_dir(src.join(&rel)).into_iter().flatten().flatten() {
-                let next_rel = rel.join(ent.file_name());
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(next_rel);
-                } else {
-                    snapshot_path(ctx, &dst.join(&next_rel), None);
-                }
-            }
-        }
-    } else {
-        snapshot_path(ctx, dst, None);
-    }
-}
-
 fn files(i: &Value, ctx: &Ctx) -> Res<String> {
     let op = arg(i, "op")?;
     let p = path(ctx, arg(i, "path")?);
@@ -5458,12 +5507,18 @@ fn files(i: &Value, ctx: &Ctx) -> Res<String> {
             if is_dir(&p) && !rec {
                 return Err(format!("{} is a directory; set recursive: true to delete it", p.display()));
             }
-            snapshot_tree(ctx, &p);
+            let note = match tree_files(&p) {
+                Ok(list) => {
+                    snapshot_paths(ctx, list.iter().map(|r| under(&p, r)));
+                    String::new()
+                }
+                Err(big) => format!("\n{}", not_checkpointed(big, op)),
+            };
             let r = if is_dir(&p) { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
             r.map_err(|e| ioerr(&p, e))?;
             invalidate_path(ctx, &p);
             crate::repomap::invalidate(&ctx.cwd);
-            Ok(format!("deleted {}", p.display()))
+            Ok(format!("deleted {}{note}", p.display()))
         }
         "move" | "copy" => {
             let t = path(ctx, arg(i, "to")?);
@@ -5472,16 +5527,29 @@ fn files(i: &Value, ctx: &Ctx) -> Res<String> {
             }
             let cp = canonical_for_check(&p);
             let ct = canonical_for_check(&t);
+            // Foo.rs -> foo.rs on a case-insensitive disk (Windows, macOS): one file, but a real rename.
+            if op == "move" && cp == ct && p != t && p.to_string_lossy().to_lowercase() == t.to_string_lossy().to_lowercase() {
+                rename_case(&p, &t).map_err(|e| ioerr(&p, e))?;
+                invalidate_path(ctx, &p);
+                invalidate_path(ctx, &t);
+                crate::repomap::invalidate(&ctx.cwd);
+                return Ok(format!("moved {} to {} (a case-only rename: /undo won't revert it)", p.display(), t.display()));
+            }
             if is_dir(&p) && (ct == cp || ct.starts_with(&cp)) {
                 return Err(format!("can't {op} {} into itself", p.display()));
             }
             if !is_dir(&p) && cp == ct {
                 return Err(format!("source and destination are the same path: {}", p.display()));
             }
-            if op == "move" {
-                snapshot_tree(ctx, &p);
-            }
-            snapshot_dest_for_tree(ctx, &p, &t);
+            // One pass over the source tree: its files, and where they land.
+            let note = match tree_files(&p) {
+                Ok(list) => {
+                    let src = list.iter().map(|r| under(&p, r)).filter(|_| op == "move");
+                    snapshot_paths(ctx, src.chain(list.iter().map(|r| under(&t, r))));
+                    String::new()
+                }
+                Err(big) => format!("\n{}", not_checkpointed(big, op)),
+            };
             if let Some(d) = t.parent() {
                 fs::create_dir_all(d).map_err(|e| ioerr(d, e))?;
             }
@@ -5498,7 +5566,7 @@ fn files(i: &Value, ctx: &Ctx) -> Res<String> {
             invalidate_path(ctx, &p);
             invalidate_path(ctx, &t);
             crate::repomap::invalidate(&ctx.cwd);
-            Ok(format!("{}{} {} to {}", op, if op == "move" { "d" } else { "ied" }, p.display(), t.display()))
+            Ok(format!("{}{} {} to {}{note}", op, if op == "move" { "d" } else { "ied" }, p.display(), t.display()))
         }
         _ => Err(format!("unknown op `{op}`; use move, copy, delete or mkdir")),
     }
@@ -6869,6 +6937,56 @@ print(sorted(v.strip() for v in r.values()))
         go("write", json!({"path": "dup.txt", "content": "foo alpha\nbar\nfoo beta\nbaz\nfoo gamma\n"}), &c);
         let (ok, err) = go("edit", json!({"path": "dup.txt", "old_string": "foo", "new_string": "qux"}), &c);
         assert!(!ok && err.contains("3 times") && err.contains("line 1: foo alpha") && err.contains("line 3: foo beta") && err.contains("line 5: foo gamma"), "{err}");
+    }
+
+    #[test]
+    fn tree_delete_and_move_checkpoint_in_one_pass() {
+        let c = ctx();
+        c.set_checkpoint_dir(c.cwd.join(".cp"));
+        for n in 0..300 {
+            fs::create_dir_all(c.cwd.join(format!("t/d{}", n % 7))).unwrap();
+            fs::write(c.cwd.join(format!("t/d{}/f{n}", n % 7)), format!("{n}")).unwrap();
+        }
+        c.begin_checkpoint("move", 0);
+        let (ok, out) = go("files", json!({"op": "move", "path": "t", "to": "u"}), &c);
+        assert!(ok && !out.contains("not checkpointed"), "{out}");
+        c.begin_checkpoint("delete", 1);
+        let t = Instant::now();
+        assert!(go("files", json!({"op": "delete", "path": "u", "recursive": true}), &c).0);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(c.checkpoints().last().unwrap().files.len(), 300);
+        c.undo_last().unwrap();
+        c.undo_last().unwrap();
+        assert_eq!(fs::read_to_string(c.cwd.join("t/d3/f10")).unwrap(), "10");
+        assert!(walk(&c.cwd.join("u")).is_empty());
+        // Past the limits: done, but said to be beyond /undo (before approval too).
+        for n in 0..=SNAP_MAX_FILES {
+            fs::create_dir_all(c.cwd.join("big")).unwrap();
+            fs::write(c.cwd.join(format!("big/{n}")), "").unwrap();
+        }
+        let i = json!({"op": "delete", "path": "big", "recursive": true});
+        assert!(preview("files", &i, &c).unwrap().contains("can't bring it back"));
+        c.begin_checkpoint("big", 2);
+        let (ok, out) = go("files", i, &c);
+        assert!(ok && out.contains("[not checkpointed: more than 2000 files"), "{out}");
+        assert!(!c.cwd.join("big").exists() && c.checkpoints().is_empty());
+    }
+
+    #[test]
+    fn case_only_rename() {
+        let c = ctx();
+        go("write", json!({"path": "cr/Foo.rs", "content": "x"}), &c);
+        let (ok, out) = go("files", json!({"op": "move", "path": "cr/Foo.rs", "to": "cr/foo.rs"}), &c);
+        assert!(ok, "{out}");
+        let names = |d: &str| {
+            let mut v: Vec<_> = fs::read_dir(c.cwd.join(d)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names("cr"), ["foo.rs"]);
+        fs::create_dir_all(c.cwd.join("cr/Dir")).unwrap();
+        rename_case(&c.cwd.join("cr/Dir"), &c.cwd.join("cr/dir")).unwrap();
+        assert_eq!(names("cr"), ["dir", "foo.rs"]);
     }
 
     #[test]
