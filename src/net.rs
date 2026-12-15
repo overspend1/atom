@@ -16,7 +16,7 @@ fn http() -> &'static crate::http::Client {
     static A: OnceLock<crate::http::Client> = OnceLock::new();
     A.get_or_init(|| {
         crate::http::Client::new(ureq::Agent::config_builder()
-            .proxy(None)
+            .proxy(crate::http::env_proxy())
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(30)))
