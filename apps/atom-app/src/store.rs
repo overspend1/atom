@@ -68,6 +68,24 @@ pub fn save(list: &[Computer]) -> Result<(), String> {
     std::fs::rename(&tmp, file()).map_err(|e| e.to_string())
 }
 
+fn settings_file() -> PathBuf {
+    dir().join("settings.json")
+}
+
+/// App settings (text size, defaults); an empty object when there are none yet.
+pub fn settings() -> Value {
+    std::fs::read_to_string(settings_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}))
+}
+
+pub fn save_settings(v: &Value) {
+    let d = dir();
+    let _ = std::fs::create_dir_all(&d);
+    let tmp = d.join("settings.json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, settings_file());
+    }
+}
+
 /// A stable name this device pairs under, e.g. "pixel-3f2a".
 pub fn device_name() -> String {
     let f = dir().join("device");

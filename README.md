@@ -7,13 +7,13 @@ Atom helps you understand a codebase, make changes, and run tests from your term
 **Linux · macOS · FreeBSD · Android (Termux)**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.3.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.3.1/install.sh | sh
 ```
 
 **Windows x64 · ARM64 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/riz3y0/atom/v0.3.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/riz3y0/atom/v0.3.1/install.ps1 | iex
 ```
 
 Both installers put Atom in `~/.local/bin` (in Termux, `$PREFIX/bin`). If your terminal can’t find `atom`, add that folder to your PATH.
@@ -24,7 +24,7 @@ Prebuilt for Linux x64, ARM64, ARMv7 and RISC-V (static, any distro), macOS Appl
 
 Run and follow Atom sessions from a window on your desktop, or from your phone while Atom works on your computer. The app is for Linux, macOS, Windows, Android and iOS, written in Rust. Desktop downloads include the `atom` command. On a phone, run `atom serve` on the computer and pair with the code it prints. See the [app guide](docs/app.md).
 
-<p><img src="docs/img/desktop-chat.png" height="300" alt="Atom app on Linux"> <img src="docs/img/android-chat.png" height="300" alt="Atom app on Android"> <img src="docs/img/ios-home.png" height="300" alt="Atom app on iPhone"></p>
+<p><img src="docs/img/desktop-approve.png" height="300" alt="Atom app on Linux"> <img src="docs/img/android-chat.png" height="300" alt="Atom app on Android"> <img src="docs/img/ios-home.png" height="300" alt="Atom app on iPhone"></p>
 
 ## Models
 

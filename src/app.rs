@@ -27,6 +27,8 @@ const KEEP: usize = 100_000;
 const MAX_WAIT: Duration = Duration::from_secs(25);
 /// Tool output sent to apps (the full text stays in the session).
 const OUT_CAP: usize = 16 << 10;
+/// Each string of an edit's input sent to apps, for its diff.
+const INPUT_CAP: usize = 16 << 10;
 
 // ---- the worker: one agent, JSON lines ----
 
@@ -47,15 +49,60 @@ fn cap(s: &str, n: usize) -> String {
     format!("{}\n[… {} KB more]", &s[..cut], (s.len() - cut) >> 10)
 }
 
+/// What an app needs of an edit-like call to draw its diff; Null for other
+/// tools. The shapes, read by apps/atom-app/src/diff.rs:
+///   write: {path, content}
+///   edit:  {path, old_string?, new_string?, edits?: [{old_string, new_string}]}
+///   patch: {diff}
+fn slim_input(name: &str, input: &Value) -> Value {
+    let keys: &[&str] = match name {
+        "write" => &["path", "content"],
+        "edit" => &["path", "old_string", "new_string"],
+        "patch" => &["diff"],
+        _ => return Value::Null,
+    };
+    let text = |v: &Value| v.as_str().map(|s| Value::from(cap(s, INPUT_CAP)));
+    let mut o = serde_json::Map::new();
+    for k in keys {
+        if let Some(v) = text(&input[*k]) {
+            o.insert((*k).into(), v);
+        }
+    }
+    if let Some(edits) = input["edits"].as_array().filter(|_| name == "edit") {
+        let edits: Vec<Value> = edits
+            .iter()
+            .take(50)
+            .map(|e| json!({"old_string": text(&e["old_string"]), "new_string": text(&e["new_string"])}))
+            .collect();
+        o.insert("edits".into(), edits.into());
+    }
+    Value::Object(o)
+}
+
+/// A tool event for apps: id, name, summary, and the edit's input when it has one.
+fn tool_json(ev: &str, id: String, name: &str, input: &Value) -> Value {
+    let mut v = json!({"ev": ev, "id": id, "summary": crate::tools::summary(name, input), "name": name});
+    let slim = slim_input(name, input);
+    if !slim.is_null() {
+        v["input"] = slim;
+    }
+    v
+}
+
 fn history_json(h: Vec<Past>) -> Value {
     Value::Array(
         h.into_iter()
             .map(|p| match p {
                 Past::Said(role, t) => json!({"role": role, "text": t}),
-                Past::Call { id, name, input, result, .. } => json!({
-                    "role": "tool", "id": id, "summary": crate::tools::summary(&name, &input), "name": name,
-                    "ok": result.as_ref().map(|r| r.0), "out": result.map(|r| cap(&r.1, OUT_CAP)),
-                }),
+                Past::Call { id, name, input, result, .. } => {
+                    let mut v = tool_json("", id, &name, &input);
+                    let o = v.as_object_mut().expect("an object");
+                    o.remove("ev");
+                    o.insert("role".into(), "tool".into());
+                    o.insert("ok".into(), json!(result.as_ref().map(|r| r.0)));
+                    o.insert("out".into(), json!(result.map(|r| cap(&r.1, OUT_CAP))));
+                    v
+                }
             })
             .collect(),
     )
@@ -158,9 +205,11 @@ pub fn worker() -> Res<()> {
                 Ev::Waiting => json!({"ev": "status", "t": "waiting"}),
                 Ev::Status(t) => json!({"ev": "status", "t": t}),
                 Ev::ToolGen(name) => json!({"ev": "status", "t": format!("writing {name}")}),
-                Ev::Tool { id, name, input, .. } => json!({"ev": "tool", "id": id, "summary": crate::tools::summary(&name, &input), "name": name}),
+                Ev::Tool { id, name, input, .. } => tool_json("tool", id, &name, &input),
                 Ev::Call { id, name, input, state, .. } => {
-                    json!({"ev": "call", "id": id, "summary": crate::tools::summary(&name, &input), "name": name, "state": format!("{state:?}")})
+                    let mut v = tool_json("call", id, &name, &input);
+                    v["state"] = format!("{state:?}").into();
+                    v
                 }
                 Ev::ToolTail { id, text } => json!({"ev": "tail", "id": id, "t": cap(&text, 4096)}),
                 Ev::ToolOut { id, ok, out } => json!({"ev": "tool_out", "id": id, "ok": ok, "out": cap(&out, OUT_CAP)}),
@@ -187,7 +236,7 @@ pub fn worker() -> Res<()> {
                 }
                 Ev::Inspect(_) | Ev::Checkpoints(_) | Ev::Verified(_) | Ev::Providers(_) => return,
                 Ev::Stats(s) => json!({"ev": "stats", "ctx": s.ctx, "limit": s.limit, "cost": s.cost, "out": s.out, "hit": s.hit}),
-                Ev::Todos(t) => json!({"ev": "todos", "items": t.into_iter().map(|(s, x)| json!({"state": s, "text": x})).collect::<Vec<_>>()}),
+                Ev::Todos(t) => json!({"ev": "todos", "items": t.into_iter().map(|(x, s)| json!({"state": s, "text": x})).collect::<Vec<_>>()}),
                 Ev::Info(t) => json!({"ev": "info", "t": t}),
                 Ev::Error(t) => json!({"ev": "error", "t": t}),
                 Ev::Models(list) => json!({"ev": "models", "list": list.into_iter().map(|m| m.id).collect::<Vec<_>>()}),
@@ -546,4 +595,26 @@ pub fn route(path: &str, i: &Value, default_cwd: &Path) -> Res<Value> {
 /// End every app session (the server is stopping).
 pub fn close_all() {
     sessions().lock().unwrap().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_events_carry_edit_inputs_only() {
+        let edit = json!({"path": "a.rs", "old_string": "x", "new_string": "y", "replace_all": true, "edits": [{"old_string": "p", "new_string": "q", "replace_all": false}]});
+        let v = tool_json("tool", "t1".into(), "edit", &edit);
+        assert_eq!(v["input"], json!({"path": "a.rs", "old_string": "x", "new_string": "y", "edits": [{"old_string": "p", "new_string": "q"}]}));
+        assert_eq!((v["ev"].as_str(), v["name"].as_str()), (Some("tool"), Some("edit")));
+        let w = tool_json("call", "t2".into(), "write", &json!({"path": "n.txt", "content": "z".repeat(40 << 10)}));
+        let content = w["input"]["content"].as_str().unwrap();
+        assert!(content.len() < 17 << 10 && content.ends_with("KB more]"));
+        assert_eq!(tool_json("tool", "t3".into(), "patch", &json!({"diff": "@@"}))["input"], json!({"diff": "@@"}));
+        assert!(tool_json("tool", "t4".into(), "bash", &json!({"command": "ls"})).get("input").is_none());
+        // History entries get the same input.
+        let h = history_json(vec![Past::Call { round: 1, id: "c".into(), name: "edit".into(), input: edit, result: Some((true, "ok".into())) }]);
+        assert_eq!((h[0]["role"].as_str(), h[0]["input"]["path"].as_str(), h[0]["ok"].as_bool()), (Some("tool"), Some("a.rs"), Some(true)));
+        assert!(h[0].get("ev").is_none());
+    }
 }

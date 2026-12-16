@@ -1,51 +1,265 @@
 import { ListView } from "std-widgets.slint";
-import { Theme, Icon, Icons } from "theme.slint";
-import { Btn, IconBtn, Spinner } from "widgets.slint";
+import { Theme, Icon, Icons, Logo } from "theme.slint";
+import { Btn, IconBtn, Chip, Spinner, Dots } from "widgets.slint";
+
+export struct TableRow {
+    cells: [styled-text],
+}
 
 export struct Block {
-    code: bool,
-    md: styled-text,
-    text: string,
+    kind: string, // prose, heading, code, quote, rule, table
+    md: styled-text, // prose, heading and quote text; code with syntax colours
+    text: string, // the raw text (code: what Copy copies)
     lang: string,
+    level: int,
+    header: [styled-text],
+    rows: [TableRow],
+}
+
+export struct DiffLine {
+    kind: string, // add, del, ctx, hunk, more
+    text: string,
+    no: string,
 }
 
 export struct ChatItem {
-    kind: string, // user, assistant, tool, note, error
+    kind: string, // user, assistant, thinking, tool, note, error
     id: string,
     title: string,
     name: string,
+    icon: string,
     detail: string,
     state: string, // run, ok, fail, wait, queue, deny, skip
     blocks: [Block],
     text: string,
     expanded: bool,
+    streaming: bool,
+    tail: bool, // last reply of a turn: gets the action row
+    elapsed: string,
+    stat-add: string,
+    stat-del: string,
+    lines: [DiffLine],
+}
+
+export struct Todo {
+    text: string,
+    state: string, // done, doing, todo
+}
+
+export struct Suggestion {
+    title: string,
+    prompt: string,
+}
+
+export struct SlashCmd {
+    name: string,
+    hint: string,
+}
+
+component CopyBtn inherits Rectangle {
+    in property <string> text;
+    in property <string> label: "Copy";
+    callback copy(string);
+    property <bool> done: false;
+    height: 26px;
+    width: hl.preferred-width + 16px;
+    border-radius: 7px;
+    background: ta.has-hover ? Theme.surface3 : transparent;
+    hl := HorizontalLayout {
+        x: 8px;
+        spacing: 5px;
+        Icon {
+            d: root.done ? Icons.check : Icons.copy;
+            size: 14px;
+            color: root.done ? Theme.ok : Theme.muted;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: root.done ? "Copied" : root.label;
+            color: root.done ? Theme.ok : Theme.muted;
+            font-size: Theme.fs-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.copy(root.text);
+            root.done = true;
+            tm.running = true;
+        }
+    }
+    tm := Timer {
+        interval: 1500ms;
+        running: false;
+        triggered => {
+            root.done = false;
+            self.running = false;
+        }
+    }
 }
 
 component CodeBlock inherits Rectangle {
-    in property <string> text;
-    in property <string> lang;
+    in property <Block> block;
+    callback copy(string);
     border-radius: 12px;
     background: Theme.code-bg;
     border-width: 1px;
     border-color: Theme.border;
+    clip: true;
     VerticalLayout {
-        padding: 12px;
-        padding-top: 8px;
-        spacing: 6px;
-        if root.lang != "": Text {
-            text: root.lang;
-            color: Theme.faint;
-            font-size: 11px;
-            font-weight: 700;
+        Rectangle {
+            height: 32px;
+            background: Theme.surface.with-alpha(0.6);
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 4px;
+                Text {
+                    text: root.block.lang == "" ? "code" : root.block.lang;
+                    color: Theme.faint;
+                    font-size: Theme.fs-xs;
+                    font-family: Theme.mono;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                CopyBtn {
+                    y: (parent.height - self.height) / 2;
+                    text: root.block.text;
+                    copy(t) => { root.copy(t); }
+                }
+            }
         }
-        TextInput {
-            text: root.text;
-            read-only: true;
-            wrap: word-wrap;
-            color: #dcdbe6;
-            font-family: Theme.mono;
-            font-size: 13px;
-            selection-background-color: Theme.accent.with-alpha(0.35);
+        HorizontalLayout {
+            padding: 12px;
+            padding-top: 10px;
+            StyledText {
+                text: root.block.md;
+                default-color: #dcdbe8;
+                default-font-family: Theme.mono;
+                default-font-size: Theme.fs-code;
+                selectable: true;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+            }
+        }
+    }
+}
+
+component TableView inherits Rectangle {
+    in property <Block> block;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+    VerticalLayout {
+        Rectangle {
+            background: Theme.surface2;
+            HorizontalLayout {
+                padding: 10px;
+                padding-left: 12px;
+                spacing: 14px;
+                for c in root.block.header: StyledText {
+                    horizontal-stretch: 1;
+                    text: c;
+                    default-color: Theme.text;
+                    default-font-size: Theme.fs-md;
+                }
+            }
+        }
+        for r[i] in root.block.rows: Rectangle {
+            background: Math.mod(i, 2) == 1 ? Theme.surface.with-alpha(0.5) : transparent;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.border;
+            }
+            HorizontalLayout {
+                padding: 9px;
+                padding-left: 12px;
+                spacing: 14px;
+                for c in r.cells: StyledText {
+                    horizontal-stretch: 1;
+                    text: c;
+                    default-color: Theme.text2;
+                    default-font-size: Theme.fs-md;
+                    link-color: Theme.mint;
+                    selectable: true;
+                }
+            }
+        }
+    }
+}
+
+component Prose inherits StyledText {
+    default-color: Theme.text;
+    default-font-size: Theme.fs-body;
+    default-font-family: Theme.sans;
+    link-color: Theme.mint;
+    selectable: true;
+    selection-background-color: Theme.accent.with-alpha(0.35);
+}
+
+component AssistantRow inherits VerticalLayout {
+    in property <ChatItem> item;
+    in property <bool> busy;
+    callback copy(string);
+    callback open-url(string);
+    spacing: 12px;
+    for b in root.item.blocks: VerticalLayout {
+        if b.kind == "prose": Prose {
+            text: b.md;
+            link-clicked(u) => { root.open-url(u); }
+        }
+        if b.kind == "heading": VerticalLayout {
+            padding-top: b.level <= 2 ? 6px : 2px;
+            Prose {
+                text: b.md;
+                default-font-size: b.level == 1 ? Theme.fs-body * 1.4 : b.level == 2 ? Theme.fs-body * 1.22 : Theme.fs-body * 1.06;
+                link-clicked(u) => { root.open-url(u); }
+            }
+        }
+        if b.kind == "code": CodeBlock {
+            block: b;
+            copy(t) => { root.copy(t); }
+        }
+        if b.kind == "quote": HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: 3px;
+                border-radius: 1.5px;
+                background: Theme.accent.with-alpha(0.55);
+            }
+            Prose {
+                text: b.md;
+                default-color: Theme.text2;
+                link-clicked(u) => { root.open-url(u); }
+            }
+        }
+        if b.kind == "rule": Rectangle {
+            height: 9px;
+            Rectangle {
+                height: 1px;
+                background: Theme.border-hi;
+            }
+        }
+        if b.kind == "table": TableView {
+            block: b;
+        }
+    }
+    if root.item.streaming && root.busy: HorizontalLayout {
+        alignment: start;
+        height: 14px;
+        Dots {
+            dot: 6px;
+            tint: Theme.accent;
+        }
+    }
+    if root.item.tail && !root.item.streaming: HorizontalLayout {
+        alignment: start;
+        spacing: 2px;
+        CopyBtn {
+            text: root.item.text;
+            copy(t) => { root.copy(t); }
         }
     }
 }
@@ -56,13 +270,13 @@ component UserRow inherits Rectangle {
     HorizontalLayout {
         alignment: end;
         Rectangle {
-            max-width: root.avail * 0.85;
-            border-radius: 18px;
+            max-width: root.avail * 0.82;
+            border-radius: 20px;
             background: Theme.user-bubble;
             border-width: 1px;
-            border-color: #3b3456;
+            border-color: Theme.user-border;
             HorizontalLayout {
-                padding: 12px;
+                padding: 11px;
                 padding-left: 16px;
                 padding-right: 16px;
                 TextInput {
@@ -70,7 +284,7 @@ component UserRow inherits Rectangle {
                     read-only: true;
                     wrap: word-wrap;
                     color: Theme.text;
-                    font-size: 15px;
+                    font-size: Theme.fs-body;
                     selection-background-color: Theme.accent.with-alpha(0.35);
                 }
             }
@@ -78,101 +292,217 @@ component UserRow inherits Rectangle {
     }
 }
 
-component AssistantRow inherits VerticalLayout {
+component ThinkingRow inherits Rectangle {
     in property <ChatItem> item;
-    spacing: 10px;
-    for b in root.item.blocks: VerticalLayout {
-        if b.code: CodeBlock {
-            text: b.text;
-            lang: b.lang;
+    callback toggle();
+    property <bool> live: item.state == "run";
+    VerticalLayout {
+        spacing: 8px;
+        Rectangle {
+            height: 28px;
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Icon {
+                    d: Icons.bulb;
+                    size: 16px;
+                    color: root.live ? Theme.accent : Theme.faint;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: root.item.title;
+                    color: root.live ? Theme.accent-hi : Theme.muted;
+                    opacity: root.live ? 0.55 + 0.45 * abs(sin(animation-tick() / 1ms * 0.18deg)) : 1;
+                    font-size: Theme.fs-md;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+                if root.item.detail != "": Icon {
+                    d: root.item.expanded ? Icons.up : Icons.down;
+                    size: 16px;
+                    color: Theme.faint;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+            TouchArea {
+                mouse-cursor: root.item.detail != "" ? pointer : default;
+                clicked => { root.toggle(); }
+            }
         }
-        if !b.code: StyledText {
-            text: b.md;
-            default-color: Theme.text;
-            default-font-size: 15px;
-            link-color: Theme.mint;
-            selectable: true;
+        if root.item.expanded && root.item.detail != "": HorizontalLayout {
+            spacing: 12px;
+            padding-left: 7px;
+            Rectangle {
+                width: 2px;
+                background: Theme.border-hi;
+            }
+            TextInput {
+                text: root.item.detail;
+                read-only: true;
+                wrap: word-wrap;
+                color: Theme.muted;
+                font-size: Theme.fs-md;
+                font-italic: true;
+            }
         }
     }
 }
 
-component ToolRow inherits Rectangle {
-    in property <ChatItem> item;
-    callback toggle();
-    property <color> tone: item.state == "ok" ? Theme.ok : item.state == "fail" ? Theme.danger : item.state == "wait" ? Theme.warn : item.state == "run" ? Theme.accent : Theme.faint;
-    border-radius: 12px;
-    background: ta.has-hover ? Theme.surface2 : Theme.surface;
-    border-width: 1px;
-    border-color: root.item.state == "wait" ? Theme.warn.with-alpha(0.5) : Theme.border;
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.toggle(); }
-    }
-    VerticalLayout {
-        padding: 10px;
-        padding-left: 12px;
-        spacing: 8px;
-        HorizontalLayout {
-            spacing: 10px;
-            Rectangle {
-                width: 10px;
-                if root.item.state == "run": Spinner {
-                    tint: root.tone;
+component DiffView inherits Rectangle {
+    in property <[DiffLine]> lines;
+    border-radius: 8px;
+    background: Theme.code-bg;
+    clip: true;
+    height: min(380px, col.preferred-height + 12px);
+    fl := Flickable {
+        content-height: col.preferred-height + 12px;
+        col := VerticalLayout {
+            y: 6px;
+            for l in root.lines: Rectangle {
+                background: l.kind == "add" ? Theme.add-bg : l.kind == "del" ? Theme.del-bg : transparent;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Text {
+                        width: 34px;
+                        text: l.no;
+                        color: Theme.faint.with-alpha(0.8);
+                        font-family: Theme.mono;
+                        font-size: Theme.fs-xs;
+                        horizontal-alignment: right;
+                        vertical-alignment: top;
+                    }
+                    Text {
+                        width: 10px;
+                        text: l.kind == "add" ? "+" : l.kind == "del" ? "−" : "";
+                        color: l.kind == "add" ? Theme.ok : Theme.danger;
+                        font-family: Theme.mono;
+                        font-size: Theme.fs-code;
+                    }
+                    Text {
+                        text: l.text;
+                        color: l.kind == "hunk" || l.kind == "more" ? Theme.accent.with-alpha(0.8) : l.kind == "ctx" ? Theme.muted : Theme.text;
+                        font-family: Theme.mono;
+                        font-size: Theme.fs-code;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
                 }
-                if root.item.state != "run": Rectangle {
-                    width: 10px;
-                    height: 10px;
-                    border-radius: 5px;
-                    background: root.tone;
-                }
-            }
-            Text {
-                text: root.item.name;
-                color: Theme.accent-hi;
-                font-family: Theme.mono;
-                font-size: 13px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-            Text {
-                text: root.item.title;
-                color: Theme.muted;
-                font-family: Theme.mono;
-                font-size: 13px;
-                overflow: elide;
-                horizontal-stretch: 1;
-                vertical-alignment: center;
-            }
-            if root.item.state == "deny" || root.item.state == "skip" || root.item.state == "queue": Text {
-                text: root.item.state == "deny" ? "denied" : root.item.state == "skip" ? "skipped" : "queued";
-                color: Theme.faint;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-            if root.item.detail != "": Icon {
-                d: root.item.expanded ? Icons.up : Icons.down;
-                color: Theme.faint;
-                width: 18px;
-                height: 18px;
-                y: (parent.height - self.height) / 2;
             }
         }
-        if root.item.expanded && root.item.detail != "": Rectangle {
+    }
+}
+
+component ToolCard inherits Rectangle {
+    in property <ChatItem> item;
+    callback toggle();
+    property <color> tone: item.state == "ok" ? Theme.mint : item.state == "fail" ? Theme.danger : item.state == "wait" ? Theme.warn : item.state == "run" ? Theme.accent : Theme.faint;
+    property <bool> openable: item.detail != "" || item.lines.length > 0;
+    border-radius: 12px;
+    background: ta.has-hover && openable ? Theme.surface2 : Theme.surface;
+    border-width: 1px;
+    border-color: item.state == "wait" ? Theme.warn.with-alpha(0.5) : item.state == "fail" ? Theme.danger.with-alpha(0.35) : Theme.border;
+    animate background { duration: Theme.quick; }
+    VerticalLayout {
+        padding: 7px;
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 8px;
+        Rectangle {
+            height: 28px;
+            ta := TouchArea {
+                mouse-cursor: root.openable ? pointer : default;
+                clicked => { root.toggle(); }
+            }
+            HorizontalLayout {
+                spacing: 9px;
+                Rectangle {
+                    width: 28px;
+                    border-radius: 8px;
+                    background: root.tone.with-alpha(0.13);
+                    if root.item.state == "run": Spinner {
+                        tint: root.tone;
+                        size: 15px;
+                    }
+                    if root.item.state != "run": Icon {
+                        d: root.item.icon;
+                        size: 15px;
+                        color: root.tone;
+                    }
+                }
+                Text {
+                    text: root.item.name;
+                    color: Theme.text;
+                    font-size: Theme.fs-sm;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.item.title;
+                    color: Theme.muted;
+                    font-family: Theme.mono;
+                    font-size: Theme.fs-sm;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                if root.item.stat-add != "": Text {
+                    text: root.item.stat-add;
+                    color: Theme.ok;
+                    font-family: Theme.mono;
+                    font-size: Theme.fs-xs;
+                    vertical-alignment: center;
+                }
+                if root.item.stat-del != "": Text {
+                    text: root.item.stat-del;
+                    color: Theme.danger;
+                    font-family: Theme.mono;
+                    font-size: Theme.fs-xs;
+                    vertical-alignment: center;
+                }
+                if root.item.state == "deny" || root.item.state == "skip" || root.item.state == "queue" || root.item.state == "wait" || root.item.state == "fail": Text {
+                    text: root.item.state == "deny" ? "denied" : root.item.state == "skip" ? "skipped" : root.item.state == "queue" ? "queued" : root.item.state == "wait" ? "needs approval" : "failed";
+                    color: root.item.state == "wait" ? Theme.warn : root.item.state == "fail" ? Theme.danger : Theme.faint;
+                    font-size: Theme.fs-xs;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                if root.item.elapsed != "" && root.item.state != "run": Text {
+                    text: root.item.elapsed;
+                    color: Theme.faint;
+                    font-size: Theme.fs-xs;
+                    vertical-alignment: center;
+                }
+                if root.openable: Icon {
+                    d: root.item.expanded ? Icons.up : Icons.down;
+                    size: 16px;
+                    color: Theme.faint;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+        }
+        if root.item.expanded && root.item.lines.length > 0: DiffView {
+            lines: root.item.lines;
+        }
+        if root.item.expanded && root.item.lines.length == 0 && root.item.detail != "": Rectangle {
             border-radius: 8px;
             background: Theme.code-bg;
-            height: min(320px, out.preferred-height + 16px);
+            clip: true;
+            height: min(340px, out.preferred-height + 20px);
             Flickable {
-                content-height: out.preferred-height + 16px;
+                content-height: out.preferred-height + 20px;
                 out := TextInput {
-                    x: 10px;
-                    y: 8px;
-                    width: parent.width - 20px;
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
                     text: root.item.detail;
                     read-only: true;
                     wrap: word-wrap;
                     color: #cfcedb;
                     font-family: Theme.mono;
-                    font-size: 12px;
+                    font-size: Theme.fs-code;
+                    selection-background-color: Theme.accent.with-alpha(0.35);
                 }
             }
         }
@@ -183,17 +513,100 @@ component NoteRow inherits Rectangle {
     in property <ChatItem> item;
     property <bool> err: item.kind == "error";
     border-radius: 12px;
-    background: err ? #3a2427 : transparent;
+    background: err ? Theme.danger-soft : transparent;
+    border-width: err ? 1px : 0;
+    border-color: Theme.danger.with-alpha(0.3);
     HorizontalLayout {
         padding: err ? 12px : 2px;
+        spacing: 10px;
         alignment: err ? stretch : center;
+        if root.err: Icon {
+            d: Icons.fail-circle;
+            size: 18px;
+            color: Theme.danger;
+        }
         TextInput {
             text: root.item.text;
             read-only: true;
             wrap: word-wrap;
             color: root.err ? Theme.danger : Theme.faint;
-            font-size: 13px;
+            font-size: Theme.fs-sm;
             horizontal-alignment: root.err ? left : center;
+        }
+    }
+}
+
+// Shown in an empty chat: what Atom can do here.
+component Hero inherits VerticalLayout {
+    in property <string> where;
+    in property <[Suggestion]> suggestions;
+    in property <length> avail;
+    callback suggest(string);
+    alignment: center;
+    spacing: 14px;
+    HorizontalLayout {
+        alignment: center;
+        Logo { size: 64px; }
+    }
+    Text {
+        text: "What should Atom do?";
+        color: Theme.text;
+        font-size: Theme.fs-hero;
+        font-weight: 700;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.where != "": Text {
+        text: "in " + root.where;
+        color: Theme.muted;
+        font-size: Theme.fs-md;
+        font-family: Theme.mono;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    Rectangle { height: 6px; }
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            spacing: 8px;
+            width: min(root.avail, 560px);
+            for s in root.suggestions: Rectangle {
+                height: Theme.touch ? 52px : 44px;
+                border-radius: 12px;
+                background: sa.pressed ? Theme.surface3 : sa.has-hover ? Theme.surface2 : Theme.surface;
+                border-width: 1px;
+                border-color: sa.has-hover ? Theme.border-hi : Theme.border;
+                animate background { duration: Theme.quick; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    Icon {
+                        d: Icons.sparkle;
+                        size: 16px;
+                        color: Theme.accent;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: s.title;
+                        color: Theme.text2;
+                        font-size: Theme.fs-md;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Icon {
+                        d: Icons.send;
+                        size: 16px;
+                        color: sa.has-hover ? Theme.accent-hi : Theme.faint;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+                sa := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.suggest(s.prompt); }
+                }
+            }
         }
     }
 }
@@ -201,10 +614,16 @@ component NoteRow inherits Rectangle {
 export component ChatList inherits Rectangle {
     in property <[ChatItem]> items;
     in property <bool> busy;
-    in property <string> status;
+    in property <bool> loaded: true;
+    in property <string> where;
+    in property <[Suggestion]> suggestions;
     callback toggle(int);
+    callback copy(string);
+    callback open-url(string);
+    callback suggest(string);
     // Stay pinned to the bottom while new output arrives, until the user scrolls up.
     in-out property <bool> follow: true;
+    property <length> column: min(root.width - 32px, Theme.readable);
     public function to-bottom() {
         list.content-y = min(0px, list.visible-height - list.content-height);
         follow = true;
@@ -218,19 +637,26 @@ export component ChatList inherits Rectangle {
         }
         for item[i] in root.items: Rectangle {
             HorizontalLayout {
-                padding-left: max(16px, (root.width - 820px) / 2);
+                padding-left: (root.width - root.column) / 2;
                 padding-right: self.padding-left;
-                padding-top: item.kind == "tool" ? 3px : 10px;
-                padding-bottom: item.kind == "tool" ? 3px : 10px;
+                padding-top: item.kind == "hidden" ? 0px : i == 0 ? 20px : item.kind == "tool" ? 3px : item.kind == "thinking" ? 6px : 12px;
+                padding-bottom: i == root.items.length - 1 ? 28px : item.kind == "hidden" ? 0px : item.kind == "tool" ? 3px : 8px;
                 VerticalLayout {
                     if item.kind == "user": UserRow {
                         item: item;
-                        avail: min(root.width - 32px, 820px);
+                        avail: root.column;
                     }
                     if item.kind == "assistant": AssistantRow {
                         item: item;
+                        busy: root.busy;
+                        copy(t) => { root.copy(t); }
+                        open-url(u) => { root.open-url(u); }
                     }
-                    if item.kind == "tool": ToolRow {
+                    if item.kind == "thinking": ThinkingRow {
+                        item: item;
+                        toggle => { root.toggle(i); }
+                    }
+                    if item.kind == "tool": ToolCard {
                         item: item;
                         toggle => { root.toggle(i); }
                     }
@@ -241,73 +667,202 @@ export component ChatList inherits Rectangle {
             }
         }
     }
-    if root.busy: Rectangle {
+    if root.items.length == 0 && !root.busy && root.loaded: Hero {
         x: (parent.width - self.width) / 2;
-        y: parent.height - self.height - 8px;
-        width: st.preferred-width + 44px;
-        height: 30px;
-        border-radius: 15px;
-        background: Theme.surface2;
-        border-width: 1px;
-        border-color: Theme.border;
-        HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 14px;
-            spacing: 8px;
-            Spinner {
-                y: (parent.height - self.height) / 2;
-            }
-            st := Text {
-                text: root.status == "" ? "working" : root.status;
-                color: Theme.muted;
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
-                max-width: 260px;
-            }
-        }
+        width: root.column;
+        height: parent.height;
+        avail: root.column;
+        where: root.where;
+        suggestions: root.suggestions;
+        suggest(p) => { root.suggest(p); }
     }
     if !root.follow: IconBtn {
-        x: parent.width - self.width - 16px;
-        y: parent.height - self.height - 8px;
-        icon: Icons.down;
-        tint: Theme.accent;
-        background: Theme.surface2;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 10px;
+        icon: Icons.arrow-down;
+        tint: Theme.text;
+        size: 38px;
+        icon-size: 18px;
+        rest: Theme.surface3;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000080;
         clicked => { root.to-bottom(); }
+    }
+}
+
+// What the agent is doing right now, above the composer.
+export component Activity inherits Rectangle {
+    in property <string> status;
+    in property <string> elapsed;
+    height: 24px;
+    HorizontalLayout {
+        padding-left: 6px;
+        spacing: 10px;
+        Dots {
+            dot: 5px;
+            tint: Theme.accent;
+        }
+        Text {
+            text: (root.status == "" ? "Working" : root.status) + "…";
+            color: Theme.muted;
+            font-size: Theme.fs-sm;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: root.elapsed;
+            color: Theme.faint;
+            font-size: Theme.fs-xs;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component PlanPanel inherits Rectangle {
+    in property <[Todo]> todos;
+    in property <int> done;
+    in property <string> current;
+    in-out property <bool> open: false;
+    border-radius: 16px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+    VerticalLayout {
+        Rectangle {
+            height: 40px;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open = !root.open; }
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                spacing: 10px;
+                Icon {
+                    d: Icons.checklist;
+                    size: 17px;
+                    color: Theme.accent;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: "Plan";
+                    color: Theme.text;
+                    font-size: Theme.fs-sm;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.done + "/" + root.todos.length;
+                    color: Theme.faint;
+                    font-size: Theme.fs-xs;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 48px;
+                    height: 4px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 2px;
+                    background: Theme.surface3;
+                    Rectangle {
+                        x: 0;
+                        width: root.todos.length == 0 ? 0 : parent.width * root.done / root.todos.length;
+                        border-radius: 2px;
+                        background: Theme.mint;
+                        animate width { duration: Theme.medium; }
+                    }
+                }
+                Text {
+                    text: root.open ? "" : root.current;
+                    color: Theme.muted;
+                    font-size: Theme.fs-sm;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Icon {
+                    d: root.open ? Icons.down : Icons.up;
+                    size: 18px;
+                    color: Theme.faint;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+        }
+        if root.open: VerticalLayout {
+            padding: 12px;
+            padding-top: 0;
+            spacing: 7px;
+            for t in root.todos: HorizontalLayout {
+                spacing: 10px;
+                Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    if t.state == "doing": Spinner {
+                        size: 15px;
+                        tint: Theme.accent;
+                    }
+                    if t.state != "doing": Icon {
+                        d: t.state == "done" ? Icons.ok-circle : Icons.circle;
+                        size: 17px;
+                        color: t.state == "done" ? Theme.mint : Theme.faint;
+                    }
+                }
+                Text {
+                    text: t.text;
+                    color: t.state == "done" ? Theme.faint : t.state == "doing" ? Theme.text : Theme.text2;
+                    font-size: Theme.fs-md;
+                    font-weight: t.state == "doing" ? 600 : 400;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
     }
 }
 
 export component Composer inherits Rectangle {
     in property <bool> busy;
     in property <bool> enabled: true;
-    in property <bool> desktop;
+    in property <bool> enter-sends: true;
+    in property <bool> toolbar: true;
+    in property <string> effort;
+    in property <bool> auto;
+    in property <string> placeholder: "Message Atom…";
     in-out property <string> text;
     callback send(string);
     callback stop();
+    callback edited(string);
+    callback effort-clicked();
+    callback auto-toggled(bool);
     public function focus-input() { input.focus(); }
     function submit() {
         if root.text != "" && root.enabled {
             root.send(root.text);
             root.text = "";
+            root.edited("");
         }
     }
-    height: min(200px, max(56px, input.preferred-height + 30px));
+    property <bool> can-send: root.text != "" && root.enabled;
+    property <bool> show-stop: root.busy && root.text == "";
     border-radius: 24px;
     background: Theme.surface2;
     border-width: 1.5px;
-    border-color: input.has-focus ? Theme.accent.with-alpha(0.7) : Theme.border;
-    animate border-color { duration: 120ms; }
-    HorizontalLayout {
-        padding-left: 18px;
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.65) : Theme.border-hi;
+    drop-shadow-blur: 18px;
+    drop-shadow-color: #00000055;
+    animate border-color { duration: Theme.quick; }
+    VerticalLayout {
+        padding-left: 16px;
         padding-right: 8px;
-        padding-top: 6px;
-        padding-bottom: 6px;
-        spacing: 8px;
+        padding-top: 10px;
+        padding-bottom: 8px;
+        spacing: 6px;
         FocusScope {
-            horizontal-stretch: 1;
+            height: min(200px, max(Theme.fs-body * 1.6, input.preferred-height));
             capture-key-pressed(e) => {
-                // Desktop: Enter sends, Shift+Enter is a new line. Phones use the button.
-                if root.desktop && e.text == Key.Return && !e.modifiers.shift && !e.modifiers.control {
+                // Enter sends, Shift+Enter is a new line. Phones use the button.
+                if root.enter-sends && !Theme.touch && e.text == Key.Return && !e.modifiers.shift && !e.modifiers.control {
                     root.submit();
                     return accept;
                 }
@@ -316,7 +871,7 @@ export component Composer inherits Rectangle {
             Flickable {
                 content-height: max(self.height, input.preferred-height);
                 input := TextInput {
-                    width: parent.width;
+                    width: parent.width - 8px;
                     height: max(self.preferred-height, parent.height);
                     text <=> root.text;
                     single-line: false;
@@ -325,40 +880,58 @@ export component Composer inherits Rectangle {
                     // never misses a word still being composed.
                     input-method-hints: { capitalization: CapitalizationMode.sentences, auto-correct: false, auto-complete: false };
                     color: Theme.text;
-                    font-size: 16px;
-                    vertical-alignment: center;
+                    font-size: Theme.fs-body;
+                    vertical-alignment: top;
                     enabled: root.enabled;
+                    selection-background-color: Theme.accent.with-alpha(0.35);
+                    edited => { root.edited(self.text); }
                 }
             }
             if root.text == "" && !(Theme.touch && input.has-focus): Text {
                 x: 0;
+                y: 0;
                 width: parent.width;
-                horizontal-alignment: left;
-                text: root.busy ? "Queue a follow-up…" : "Ask Atom to do something…";
+                text: root.busy ? "Queue a follow-up…" : root.placeholder;
                 color: Theme.faint;
-                font-size: 16px;
-                vertical-alignment: center;
+                font-size: Theme.fs-body;
+                vertical-alignment: top;
+                horizontal-alignment: left;
             }
         }
-        Rectangle {
-            width: 40px;
-            VerticalLayout {
-                alignment: end;
-                Rectangle {
-                    width: 40px;
-                    height: 40px;
-                    border-radius: 20px;
-                    property <bool> can-send: root.text != "" && root.enabled;
-                    background: root.busy && root.text == "" ? Theme.surface3 : can-send ? Theme.accent : Theme.surface3;
-                    Icon {
-                        d: root.busy && root.text == "" ? Icons.stop : Icons.send;
-                        color: root.busy && root.text == "" ? Theme.danger : can-send ? Theme.accent-ink : Theme.faint;
-                    }
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            if root.busy && root.text == "" { root.stop(); } else { root.submit(); }
-                        }
+        HorizontalLayout {
+            spacing: 6px;
+            height: 36px;
+            if root.toolbar: Chip {
+                y: (parent.height - self.height) / 2;
+                icon: Icons.speed;
+                text: root.effort == "" ? "Effort" : root.effort;
+                dropdown: true;
+                clicked => { root.effort-clicked(); }
+            }
+            Chip {
+                y: (parent.height - self.height) / 2;
+                icon: Icons.bolt;
+                text: "Auto-approve";
+                active: root.auto;
+                tint: Theme.warn;
+                clicked => { root.auto-toggled(!root.auto); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: root.show-stop ? (sb.has-hover ? Theme.surface4 : Theme.surface3) : root.can-send ? (sb.has-hover ? Theme.accent-hi : Theme.accent) : Theme.surface3;
+                animate background { duration: Theme.quick; }
+                Icon {
+                    d: root.show-stop ? Icons.stop : Icons.send;
+                    size: 18px;
+                    color: root.show-stop ? Theme.text : root.can-send ? Theme.accent-ink : Theme.faint;
+                }
+                sb := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        if root.show-stop { root.stop(); } else { root.submit(); }
                     }
                 }
             }
@@ -369,6 +942,7 @@ export component Composer inherits Rectangle {
 export component AskCard inherits Rectangle {
     in property <string> summary;
     in property <string> preview;
+    in property <[DiffLine]> lines;
     in property <bool> danger;
     in property <bool> input-mode;
     in property <string> prompt;
@@ -378,47 +952,73 @@ export component AskCard inherits Rectangle {
     border-radius: 20px;
     background: Theme.surface;
     border-width: 1.5px;
-    border-color: danger ? Theme.danger.with-alpha(0.7) : Theme.warn.with-alpha(0.55);
-    drop-shadow-blur: 24px;
-    drop-shadow-color: #00000080;
+    border-color: danger ? Theme.danger.with-alpha(0.6) : input-mode ? Theme.accent.with-alpha(0.5) : Theme.warn.with-alpha(0.5);
+    drop-shadow-blur: 28px;
+    drop-shadow-color: #00000090;
     VerticalLayout {
         padding: 16px;
         spacing: 12px;
         HorizontalLayout {
             spacing: 10px;
-            Icon {
-                d: root.input-mode ? Icons.chat : Icons.bolt;
-                color: root.danger ? Theme.danger : Theme.warn;
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: 10px;
+                background: root.danger ? Theme.danger-soft : root.input-mode ? Theme.accent-soft : Theme.warn-soft;
+                Icon {
+                    d: root.input-mode ? Icons.chat : Icons.bolt;
+                    size: 18px;
+                    color: root.danger ? Theme.danger : root.input-mode ? Theme.accent : Theme.warn;
+                }
             }
             Text {
-                text: root.input-mode ? "Atom asks" : root.danger ? "Approve a risky action?" : "Approve this action?";
+                text: root.input-mode ? "Atom has a question" : root.danger ? "Allow a risky action?" : "Allow this action?";
                 color: Theme.text;
-                font-size: 15px;
+                font-size: Theme.fs-lg;
                 font-weight: 700;
                 vertical-alignment: center;
             }
         }
-        Text {
-            text: root.input-mode ? root.prompt : root.summary;
-            color: root.input-mode ? Theme.text : Theme.accent-hi;
-            font-family: root.input-mode ? "" : Theme.mono;
-            font-size: 14px;
+        if root.input-mode: Text {
+            text: root.prompt;
+            color: Theme.text;
+            font-size: Theme.fs-body;
             wrap: word-wrap;
         }
-        if root.preview != "" && !root.input-mode: Rectangle {
+        if !root.input-mode: Rectangle {
             border-radius: 10px;
             background: Theme.code-bg;
-            height: min(220px, pv.preferred-height + 16px);
+            HorizontalLayout {
+                padding: 10px;
+                padding-left: 12px;
+                Text {
+                    text: root.summary;
+                    color: Theme.accent-hi;
+                    font-family: Theme.mono;
+                    font-size: Theme.fs-code;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if !root.input-mode && root.lines.length > 0: DiffView {
+            lines: root.lines;
+            height: min(240px, self.preferred-height);
+        }
+        if !root.input-mode && root.lines.length == 0 && root.preview != "": Rectangle {
+            border-radius: 10px;
+            background: Theme.code-bg;
+            clip: true;
+            height: min(220px, pv.preferred-height + 20px);
             Flickable {
-                content-height: pv.preferred-height + 16px;
+                content-height: pv.preferred-height + 20px;
                 pv := Text {
-                    x: 10px;
-                    y: 8px;
-                    width: parent.width - 20px;
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
                     text: root.preview;
                     color: #cfcedb;
                     font-family: Theme.mono;
-                    font-size: 12px;
+                    font-size: Theme.fs-code;
                     wrap: word-wrap;
                 }
             }
@@ -452,31 +1052,87 @@ export component AskCard inherits Rectangle {
                 clicked => { root.answer(o); }
             }
             Rectangle {
-                height: 44px;
+                height: Theme.tap + 6px;
                 border-radius: 12px;
                 background: Theme.surface2;
+                border-width: 1px;
+                border-color: ri.has-focus ? Theme.accent : Theme.border;
                 HorizontalLayout {
-                    padding-left: 12px;
+                    padding-left: 14px;
                     padding-right: 4px;
-                    TextInput {
+                    ri := TextInput {
                         text <=> root.reply;
                         color: Theme.text;
-                        font-size: 15px;
+                        font-size: Theme.fs-body;
                         vertical-alignment: center;
-                        accepted => { root.answer(root.reply); root.reply = ""; }
+                        accepted => {
+                            root.answer(root.reply);
+                            root.reply = "";
+                        }
                     }
                     IconBtn {
                         icon: Icons.send;
                         tint: Theme.accent;
-                        y: 2px;
-                        clicked => { root.answer(root.reply); root.reply = ""; }
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.answer(root.reply);
+                            root.reply = "";
+                        }
                     }
                 }
             }
             Btn {
                 text: "Skip";
                 kind: "text";
+                small: true;
                 clicked => { root.answer("\u{1}skip"); }
+            }
+        }
+    }
+}
+
+// Commands the composer offers when the draft starts with "/".
+export component SlashMenu inherits Rectangle {
+    in property <[SlashCmd]> cmds;
+    callback pick(string);
+    border-radius: 16px;
+    background: Theme.surface2;
+    border-width: 1px;
+    border-color: Theme.border-hi;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #00000090;
+    height: lay.preferred-height;
+    lay := VerticalLayout {
+        padding: 6px;
+        for c in root.cmds: Rectangle {
+            height: Theme.touch ? 48px : 40px;
+            border-radius: 10px;
+            background: ca.has-hover ? Theme.surface3 : transparent;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                Text {
+                    text: "/" + c.name;
+                    color: Theme.accent-hi;
+                    font-family: Theme.mono;
+                    font-size: Theme.fs-md;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    min-width: 90px;
+                }
+                Text {
+                    text: c.hint;
+                    color: Theme.muted;
+                    font-size: Theme.fs-sm;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+            ca := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.pick(c.name); }
             }
         }
     }

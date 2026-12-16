@@ -1,13 +1,14 @@
-import { ScrollView, AboutSlint, Switch } from "std-widgets.slint";
+import { ScrollView, AboutSlint, ListView } from "std-widgets.slint";
 import { Theme, Icon, Icons, Logo } from "theme.slint";
-import { Btn, IconBtn, Field, ListRow, SectionTitle, Spinner } from "widgets.slint";
-import { ChatList, Composer, AskCard, ChatItem, Block } from "chat.slint";
-export { Theme }
+import { Btn, IconBtn, Chip, Field, ListRow, SideRow, SectionTitle, Spinner, Dots, Skeleton, Toggle, Segmented, Screen, Card, CodeLine } from "widgets.slint";
+import { ChatList, Composer, AskCard, PlanPanel, Activity, SlashMenu, ChatItem, Block, TableRow, DiffLine, Todo, Suggestion, SlashCmd } from "chat.slint";
+export { Theme, Icons }
 
 export struct Computer {
     name: string,
     detail: string,
     local: bool,
+    status: string, // online, offline, checking, ""
 }
 
 export struct Folder {
@@ -24,57 +25,67 @@ export struct SessionRow {
     busy: bool,
 }
 
+export struct ModelRow {
+    id: string,
+    name: string,
+    hint: string,
+    current: bool,
+}
+
 component TopBar inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
     in property <bool> can-back;
+    in property <bool> mono-sub;
     callback back();
-    height: 60px;
+    height: Theme.touch ? 60px : 56px;
     background: Theme.bg;
-    @children
     HorizontalLayout {
-        padding-left: root.can-back ? 6px : 18px;
+        padding-left: root.can-back ? 6px : 20px;
         padding-right: 10px;
-        spacing: 4px;
+        spacing: 6px;
         if root.can-back: IconBtn {
             icon: Icons.back;
+            tint: Theme.text;
             y: (parent.height - self.height) / 2;
             clicked => { root.back(); }
         }
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
-            spacing: 1px;
+            spacing: 2px;
             Text {
                 text: root.title;
                 color: Theme.text;
-                font-size: 18px;
+                font-size: Theme.fs-lg;
                 font-weight: 700;
                 overflow: elide;
             }
             if root.subtitle != "": Text {
                 text: root.subtitle;
                 color: Theme.muted;
-                font-size: 12px;
+                font-size: Theme.fs-xs;
+                font-family: root.mono-sub ? Theme.mono : Theme.sans;
                 overflow: elide;
             }
         }
+        @children
     }
     Rectangle {
         y: parent.height - 1px;
         height: 1px;
-        background: Theme.border.with-alpha(0.6);
+        background: Theme.border.with-alpha(0.7);
     }
 }
 
 // A centered column, as wide as a phone or a readable desktop page.
 component Page inherits ScrollView {
     in property <length> max-w: 720px;
-    property <length> side: max(16px, (self.visible-width - self.max-w) / 2);
+    property <length> side: max(Theme.touch ? 16px : 28px, (self.visible-width - self.max-w) / 2);
     VerticalLayout {
         alignment: start;
-        padding-top: 18px;
-        padding-bottom: 28px;
+        padding-top: 22px;
+        padding-bottom: 36px;
         padding-left: root.side;
         padding-right: root.side;
         spacing: 10px;
@@ -82,71 +93,460 @@ component Page inherits ScrollView {
     }
 }
 
-component EmptyHint inherits Rectangle {
+component Section inherits HorizontalLayout {
+    in property <string> text;
+    padding-top: 14px;
+    padding-bottom: 2px;
+    padding-left: 4px;
+    SectionTitle { text: root.text; }
+}
+
+component SkeletonRows inherits VerticalLayout {
+    in property <int> count: 3;
+    spacing: 10px;
+    for i in root.count: Rectangle {
+        height: Theme.touch ? 68px : 60px;
+        border-radius: Theme.radius;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding: 11px;
+            spacing: 13px;
+            Skeleton {
+                width: 38px;
+                border-radius: 11px;
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                Skeleton {
+                    height: 12px;
+                    width: 150px + 40px * i;
+                }
+                Skeleton {
+                    height: 10px;
+                    width: 230px - 30px * i;
+                }
+            }
+        }
+    }
+}
+
+component Hint inherits Card {
     in property <string> title;
     in property <string> body;
     in property <string> code;
-    border-radius: Theme.radius;
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.border;
+    callback copy(string);
     VerticalLayout {
         padding: 18px;
         spacing: 10px;
         Text {
             text: root.title;
             color: Theme.text;
-            font-size: 16px;
+            font-size: Theme.fs-lg;
             font-weight: 700;
             wrap: word-wrap;
         }
         Text {
             text: root.body;
             color: Theme.muted;
-            font-size: 14px;
+            font-size: Theme.fs-md;
             wrap: word-wrap;
         }
-        if root.code != "": Rectangle {
-            border-radius: 10px;
-            background: Theme.code-bg;
-            height: 40px;
+        if root.code != "": CodeLine {
+            text: root.code;
+            copy(t) => { root.copy(t); }
+        }
+    }
+}
+
+component SettingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> body;
+    spacing: 16px;
+    padding: 14px;
+    padding-left: 16px;
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        horizontal-stretch: 1;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.fs-body;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        if root.body != "": Text {
+            text: root.body;
+            color: Theme.muted;
+            font-size: Theme.fs-sm;
+            wrap: word-wrap;
+        }
+    }
+    @children
+}
+
+// How full the model's context is.
+component CtxRing inherits Rectangle {
+    in property <float> pct;
+    property <float> p: max(0.01, min(0.999, pct));
+    property <angle> a0: -90deg;
+    property <angle> a1: -90deg + p * 360deg;
+    width: 18px;
+    height: 18px;
+    Rectangle {
+        border-radius: 9px;
+        border-width: 2.5px;
+        border-color: Theme.surface4;
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.pct > 0.85 ? Theme.danger : root.pct > 0.6 ? Theme.warn : Theme.mint;
+        stroke-width: 2.5px;
+        commands: "M " + (12 + 10.3 * cos(root.a0)) + " " + (12 + 10.3 * sin(root.a0)) + " A 10.3 10.3 0 " + (root.p > 0.5 ? 1 : 0) + " 1 " + (12 + 10.3 * cos(root.a1)) + " " + (12 + 10.3 * sin(root.a1));
+    }
+}
+
+component Popover inherits Rectangle {
+    border-radius: 16px;
+    background: Theme.surface2;
+    border-width: 1px;
+    border-color: Theme.border-hi;
+    drop-shadow-blur: 28px;
+    drop-shadow-color: #000000a0;
+    clip: true;
+}
+
+component MenuItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> checked;
+    in property <bool> danger;
+    callback clicked();
+    height: Theme.touch ? 48px : 38px;
+    border-radius: 10px;
+    background: ma.pressed ? Theme.surface4 : ma.has-hover ? Theme.surface3 : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 12px;
+        Icon {
+            d: root.checked ? Icons.check : root.icon;
+            size: 17px;
+            color: root.checked ? Theme.accent : root.danger ? Theme.danger : Theme.muted;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: root.text;
+            color: root.danger ? Theme.danger : Theme.text;
+            font-size: Theme.fs-md;
+            font-weight: root.checked ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: Theme.faint;
+            font-size: Theme.fs-xs;
+            vertical-alignment: center;
+        }
+    }
+    ma := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ModelMenu inherits Popover {
+    in property <[ModelRow]> models;
+    in property <bool> searching;
+    in-out property <string> filter;
+    callback filter-changed(string);
+    callback pick(string);
+    // Tall enough for the list, so a short list doesn't leave a gap.
+    out property <length> want: 128px + (Theme.touch ? 52px : 44px) * max(2, root.models.length);
+    init => {
+        if !Theme.touch { f.focus-input(); }
+    }
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        HorizontalLayout {
+            padding-left: 6px;
+            height: 30px;
             Text {
-                x: 12px;
-                text: root.code;
-                color: Theme.mint;
-                font-family: Theme.mono;
-                font-size: 14px;
+                text: "Model";
+                color: Theme.text;
+                font-size: Theme.fs-md;
+                font-weight: 700;
                 vertical-alignment: center;
-                height: parent.height;
+            }
+        }
+        f := Field {
+            icon: Icons.search;
+            placeholder: "Search models";
+            text <=> root.filter;
+            edited(t) => { root.filter-changed(t); }
+        }
+        if root.models.length == 0: HorizontalLayout {
+            alignment: center;
+            spacing: 10px;
+            height: 80px;
+            if root.searching: Spinner { y: (parent.height - self.height) / 2; }
+            Text {
+                text: root.searching ? "Finding models…" : "No models match";
+                color: Theme.muted;
+                font-size: Theme.fs-md;
+                vertical-alignment: center;
+            }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for m in root.models: Rectangle {
+                height: Theme.touch ? 52px : 44px;
+                border-radius: 10px;
+                background: ma.pressed ? Theme.surface4 : ma.has-hover ? Theme.surface3 : m.current ? Theme.accent-soft : transparent;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    Icon {
+                        d: Icons.check;
+                        size: 16px;
+                        color: m.current ? Theme.accent : transparent;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: m.name;
+                            color: m.current ? Theme.accent-hi : Theme.text;
+                            font-size: Theme.fs-md;
+                            font-weight: m.current ? 700 : 500;
+                            overflow: elide;
+                        }
+                        if m.hint != "": Text {
+                            text: m.hint;
+                            color: Theme.faint;
+                            font-size: Theme.fs-xs;
+                            overflow: elide;
+                        }
+                    }
+                }
+                ma := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.pick(m.id); }
+                }
             }
         }
     }
 }
 
+component Sidebar inherits Rectangle {
+    in property <string> computer-name;
+    in property <string> computer-detail;
+    in property <bool> has-computer;
+    in property <[SessionRow]> live;
+    in property <[Folder]> projects;
+    in property <[SessionRow]> sessions;
+    in property <bool> more-sessions;
+    in property <string> active-path;
+    in property <string> active-sid;
+    in property <string> active-session;
+    in property <string> page;
+    callback new-chat();
+    callback show-computers();
+    callback attach(string);
+    callback open-project(string);
+    callback resume(string);
+    callback all-sessions();
+    callback browse();
+    callback settings();
+    background: Theme.sidebar;
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.border;
+    }
+    VerticalLayout {
+        padding: 10px;
+        padding-top: 10px;
+        padding-right: 11px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: 44px;
+            padding-left: 8px;
+            spacing: 10px;
+            Logo {
+                size: 24px;
+                y: (parent.height - self.height) / 2;
+            }
+            Text {
+                text: "Atom";
+                color: Theme.text;
+                font-size: Theme.fs-lg;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            IconBtn {
+                icon: Icons.edit;
+                icon-size: 18px;
+                enabled: root.active-path != "";
+                y: (parent.height - self.height) / 2;
+                clicked => { root.new-chat(); }
+            }
+        }
+        Rectangle {
+            height: 54px;
+            border-radius: 12px;
+            background: ca.pressed ? Theme.surface3 : ca.has-hover || root.page == "computers" ? Theme.surface2 : Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            animate background { duration: Theme.quick; }
+            HorizontalLayout {
+                padding: 9px;
+                padding-right: 8px;
+                spacing: 10px;
+                Rectangle {
+                    width: 34px;
+                    border-radius: 9px;
+                    background: Theme.mint.with-alpha(0.13);
+                    Icon {
+                        d: Icons.computer;
+                        size: 18px;
+                        color: Theme.mint;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 1px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.has-computer ? root.computer-name : "Choose a computer";
+                        color: Theme.text;
+                        font-size: Theme.fs-md;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    if root.has-computer && root.computer-detail != "": Text {
+                        text: root.computer-detail;
+                        color: Theme.faint;
+                        font-size: Theme.fs-xs;
+                        overflow: elide;
+                    }
+                }
+                Icon {
+                    d: Icons.down;
+                    size: 18px;
+                    color: Theme.faint;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+            ca := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.show-computers(); }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 1px;
+                if root.live.length > 0: Section { text: "RUNNING"; }
+                for s in root.live: SideRow {
+                    icon: Icons.chat;
+                    icon-color: Theme.mint;
+                    text: s.title == "" ? "New session" : s.title;
+                    working: s.busy;
+                    active: root.page == "chat" && s.id == root.active-sid;
+                    clicked => { root.attach(s.id); }
+                }
+                if root.has-computer: Section { text: "PROJECTS"; }
+                for p in root.projects: VerticalLayout {
+                    spacing: 1px;
+                    SideRow {
+                        icon: p.path == root.active-path ? Icons.folder-open : Icons.folder;
+                        icon-color: p.path == root.active-path ? Theme.accent : Theme.muted;
+                        text: p.name;
+                        active: p.path == root.active-path && root.page == "sessions";
+                        clicked => { root.open-project(p.path); }
+                    }
+                    if p.path == root.active-path: VerticalLayout {
+                        spacing: 1px;
+                        for s in root.sessions: SideRow {
+                            indent: 27px;
+                            text: s.title;
+                            hint: s.detail;
+                            active: root.page == "chat" && s.id == root.active-session;
+                            clicked => { root.resume(s.id); }
+                        }
+                        if root.more-sessions: SideRow {
+                            indent: 27px;
+                            text: "All sessions…";
+                            clicked => { root.all-sessions(); }
+                        }
+                    }
+                }
+                if root.has-computer: SideRow {
+                    icon: Icons.add;
+                    text: "Open a folder…";
+                    clicked => { root.browse(); }
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        SideRow {
+            icon: Icons.settings;
+            text: "Settings";
+            active: root.page == "settings";
+            clicked => { root.settings(); }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
-    title: "Atom";
+    title: root.window-title;
     icon: @image-url("../packaging/icon-256.png");
     background: Theme.bg;
-    preferred-width: 1080px;
-    preferred-height: 760px;
+    preferred-width: 1180px;
+    preferred-height: 800px;
     min-width: 320px;
     min-height: 460px;
-    default-font-size: 15px;
+    default-font-family: Theme.sans;
+    default-font-size: Theme.fs-body;
 
-    // Navigation: computers, pair, projects, browse, sessions, chat, about.
+    // Navigation: computers, pair, projects, browse, sessions, chat, settings.
     in-out property <string> page: "computers";
     in property <bool> desktop: true;
     in property <bool> loading;
     in property <string> toast;
+    in property <string> toast-kind; // error, info, ok
     in property <string> version;
+    in property <string> window-title: "Atom";
     callback back();
+    property <bool> wide: root.width >= 880px;
 
     // Computers
     in property <[Computer]> computers;
+    in property <bool> has-computer;
     callback open-computer(int);
     callback remove-computer(int);
     callback add-computer();
-    callback show-about();
+    callback show-computers();
+    callback show-settings();
 
     // Pairing
     in-out property <string> pair-addr;
@@ -177,26 +577,51 @@ export component AppWindow inherits Window {
     in property <string> project-name;
     in property <string> project-path;
     in property <[SessionRow]> sessions;
+    in property <[SessionRow]> side-sessions;
+    in property <bool> more-sessions;
+    in-out property <string> session-filter;
+    in-out property <string> new-draft;
+    callback filter-sessions(string);
     callback new-chat();
+    callback start-with(string);
     callback resume(string);
 
     // Chat
     in property <[ChatItem]> items;
+    in property <bool> chat-loaded;
     in property <bool> busy;
     in property <bool> alive: true;
     in property <string> status;
+    in property <string> elapsed;
     in property <string> model;
+    in property <string> model-short;
     in property <string> usage;
+    in property <float> ctx-pct;
     in property <string> chat-title;
+    in property <string> live-sid;
+    in property <string> session-id;
     in-out property <bool> auto-approve;
     in property <bool> asking;
     in property <bool> ask-input;
     in property <bool> ask-danger;
     in property <string> ask-summary;
     in property <string> ask-preview;
+    in property <[DiffLine]> ask-lines;
     in property <[string]> ask-options;
-    in property <[string]> models;
+    in property <[ModelRow]> models;
+    in property <bool> models-searching;
+    in-out property <string> model-filter;
     in-out property <bool> model-menu;
+    in property <string> effort;
+    in-out property <bool> effort-menu;
+    in-out property <bool> more-menu;
+    in property <bool> sessions-loaded: true;
+    in property <[Todo]> todos;
+    in property <int> todo-done;
+    in property <string> todo-current;
+    in-out property <bool> plan-open;
+    in property <[Suggestion]> suggestions;
+    in property <[SlashCmd]> slash;
     in-out property <string> draft;
     callback send(string);
     callback stop();
@@ -205,467 +630,971 @@ export component AppWindow inherits Window {
     callback set-auto(bool);
     callback pick-model(string);
     callback want-models();
+    callback filter-models(string);
+    callback pick-effort(string);
+    callback draft-edited(string);
+    callback slash-pick(string);
+    callback compact();
+    callback clear-chat();
+    callback copy-session-id();
+    callback open-url(string);
+
+    // Settings
+    in-out property <int> text-size: 1;
+    in-out property <bool> enter-sends: true;
+    in-out property <bool> auto-default: false;
+    callback set-text-size(int);
+    callback set-enter-sends(bool);
+    callback set-auto-default(bool);
+
+    // A question before something destructive.
+    in-out property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-body;
+    in property <string> confirm-label;
+    callback confirm-ok();
 
     property <length> inset-top: self.safe-area-insets.top;
     property <length> inset-bottom: max(self.safe-area-insets.bottom, self.virtual-keyboard-size.height);
 
-    // Android's Back button and Escape on desktop go back a page.
+    public function copy-text(t: string) {
+        clip.text = t;
+        clip.select-all();
+        clip.copy();
+        clip.clear-selection();
+    }
+
+    function close-menus() -> bool {
+        if root.model-menu || root.effort-menu || root.more-menu || root.confirm-open {
+            root.model-menu = false;
+            root.effort-menu = false;
+            root.more-menu = false;
+            root.confirm-open = false;
+            return true;
+        }
+        false
+    }
+
+    function open-models() {
+        root.effort-menu = false;
+        root.more-menu = false;
+        root.model-menu = !root.model-menu;
+        if root.model-menu {
+            root.model-filter = "";
+            root.want-models();
+        }
+    }
+
+    // Android's Back button and Escape on desktop go back a page or close a menu.
     changed page => {
-        if root.page != "chat" || !root.desktop { fs.focus(); }
+        root.close-menus();
+        if root.page != "chat" || Theme.touch { fs.focus(); }
     }
     init => { fs.focus(); }
-    fs := FocusScope {
-    key-pressed(e) => {
-        if e.text == Key.Back || e.text == Key.Escape {
-            if root.model-menu {
-                root.model-menu = false;
-                return accept;
-            }
-            if root.page != "computers" {
-                root.back();
-                return accept;
-            }
-        }
-        reject
+    clip := TextInput {
+        x: -4000px;
+        width: 10px;
+        height: 10px;
+        opacity: 0;
+        read-only: true;
     }
-    VerticalLayout {
-        padding-top: root.inset-top;
-        padding-bottom: root.inset-bottom;
-        padding-left: root.safe-area-insets.left;
-        padding-right: root.safe-area-insets.right;
-
-        // ---- computers ----
-        if root.page == "computers": VerticalLayout {
-            Rectangle {
-                height: 60px;
-                HorizontalLayout {
-                    padding-left: 18px;
-                    padding-right: 10px;
-                    spacing: 12px;
-                    Logo {
-                        size: 34px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    Text {
-                        text: "Atom";
-                        color: Theme.text;
-                        font-size: 22px;
-                        font-weight: 800;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    IconBtn {
-                        icon: Icons.info;
-                        tint: Theme.muted;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.show-about(); }
-                    }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Back || e.text == Key.Escape {
+                if root.close-menus() { return accept; }
+                if root.page == "chat" && root.busy && !Theme.touch {
+                    root.stop();
+                    return accept;
+                }
+                if root.page != "computers" && (Theme.touch || !root.wide || root.page == "pair" || root.page == "browse" || root.page == "settings") {
+                    root.back();
+                    return accept;
+                }
+                return reject;
+            }
+            if e.modifiers.control && !e.modifiers.shift {
+                if e.text == "n" && root.project-path != "" {
+                    root.new-chat();
+                    return accept;
+                }
+                if e.text == "k" && root.page == "chat" {
+                    root.open-models();
+                    return accept;
+                }
+                if e.text == "," {
+                    root.show-settings();
+                    return accept;
                 }
             }
-            Page {
-                SectionTitle { text: "COMPUTERS"; }
-                for c[i] in root.computers: ListRow {
-                    icon: c.local ? Icons.terminal : Icons.computer;
-                    icon-color: c.local ? Theme.mint : Theme.accent;
-                    title: c.name;
-                    subtitle: c.detail;
-                    trailing-icon: c.local ? Icons.chevron : Icons.delete;
-                    trailing-action: !c.local;
-                    clicked => { root.open-computer(i); }
-                    trailing-clicked => { root.remove-computer(i); }
-                }
-                if root.computers.length == (root.desktop ? 1 : 0): EmptyHint {
-                    title: root.desktop ? "Use your other computers too" : "Use Atom from here";
-                    body: root.desktop ? "Start Atom on another computer with the command below, then add it with the address and code it prints. Tailscale or your local network both work." : "Atom runs on your computer. Start it there with the command below, then add that computer with the address and code it prints. Use your Tailscale or local network address.";
-                    code: "atom serve";
-                }
-                Btn {
-                    text: "Add a computer";
-                    icon: Icons.add;
-                    kind: "tonal";
-                    clicked => { root.add-computer(); }
-                }
-            }
+            reject
         }
 
-        // ---- pairing ----
-        if root.page == "pair": VerticalLayout {
-            TopBar {
-                title: "Add a computer";
-                can-back: true;
-                back => { root.back(); }
-            }
-            Page {
-                max-w: 520px;
-                EmptyHint {
-                    title: "On the computer";
-                    body: "Run this in a terminal. It prints an address and a pairing code that works once, for 5 minutes.";
-                    code: "atom serve";
-                }
-                Field {
-                    label: "Address";
-                    placeholder: "100.64.0.5 or my-pc:7477";
-                    text <=> root.pair-addr;
-                    mono: true;
-                }
-                Field {
-                    label: "Pairing code";
-                    placeholder: "8 letters";
-                    text <=> root.pair-code;
-                    mono: true;
-                    accepted => { root.do-pair(); }
-                }
-                if root.pair-error != "": Text {
-                    text: root.pair-error;
-                    color: Theme.danger;
-                    wrap: word-wrap;
-                    font-size: 14px;
-                }
-                Btn {
-                    text: root.pair-busy ? "Pairing…" : "Pair";
-                    // Not tied to the fields: a phone keyboard may still hold the text it is composing.
-                    enabled: !root.pair-busy;
-                    clicked => { root.do-pair(); }
-                }
-                Text {
-                    text: "Paired devices get full access to that computer: its files, commands and model. The connection is signed with a key only the two of you know.";
-                    color: Theme.faint;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-            }
-        }
+        HorizontalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            padding-top: root.inset-top;
+            padding-bottom: root.inset-bottom;
+            padding-left: root.safe-area-insets.left;
+            padding-right: root.safe-area-insets.right;
 
-        // ---- projects ----
-        if root.page == "projects": VerticalLayout {
-            TopBar {
-                title: root.computer-name;
-                subtitle: root.computer-detail;
-                can-back: true;
-                back => { root.back(); }
-                IconBtn {
-                    x: parent.width - self.width - 10px;
-                    y: (parent.height - self.height) / 2;
-                    icon: Icons.refresh;
-                    tint: Theme.muted;
-                    clicked => { root.refresh(); }
-                }
+            if root.wide: Sidebar {
+                width: 284px;
+                computer-name: root.computer-name;
+                computer-detail: root.computer-detail;
+                has-computer: root.has-computer;
+                live: root.live;
+                projects: root.projects;
+                sessions: root.side-sessions;
+                more-sessions: root.more-sessions;
+                active-path: root.project-path;
+                active-sid: root.live-sid;
+                active-session: root.session-id;
+                page: root.page;
+                new-chat => { root.new-chat(); }
+                show-computers => { root.show-computers(); }
+                attach(s) => { root.attach(s); }
+                open-project(p) => { root.open-project(p); }
+                resume(id) => { root.resume(id); }
+                all-sessions => { root.open-project(root.project-path); }
+                browse => { root.browse(""); }
+                settings => { root.show-settings(); }
             }
-            Page {
-                if root.live.length > 0: SectionTitle { text: "RUNNING NOW"; }
-                for s in root.live: ListRow {
-                    icon: Icons.chat;
-                    icon-color: Theme.mint;
-                    title: s.title == "" ? "New session" : s.title;
-                    subtitle: s.detail;
-                    badge: s.busy ? "WORKING" : "";
-                    clicked => { root.attach(s.id); }
-                }
-                SectionTitle { text: "PROJECTS"; }
-                for p in root.projects: ListRow {
-                    icon: Icons.folder;
-                    title: p.name;
-                    subtitle: p.path;
-                    clicked => { root.open-project(p.path); }
-                }
-                if root.projects.length == 0 && !root.loading: Text {
-                    text: "No projects with Atom sessions yet. Pick a folder to start one.";
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-                Btn {
-                    text: "Open a folder";
-                    icon: Icons.folder;
-                    kind: "tonal";
-                    clicked => { root.browse(""); }
-                }
-            }
-        }
 
-        // ---- folder browser ----
-        if root.page == "browse": VerticalLayout {
-            TopBar {
-                title: "Choose a folder";
-                subtitle: root.browse-path;
-                can-back: true;
-                back => { root.back(); }
-            }
-            Page {
-                ListRow {
-                    icon: Icons.up;
-                    icon-color: Theme.muted;
-                    title: "..";
-                    subtitle: "Up one level";
-                    trailing-icon: "";
-                    clicked => { root.browse-up(); }
-                }
-                for d in root.browse-dirs: ListRow {
-                    icon: Icons.folder;
-                    icon-color: d.git ? Theme.mint : Theme.accent;
-                    title: d.name;
-                    badge: d.git ? "GIT" : "";
-                    clicked => { root.browse(d.path); }
-                }
-            }
-            Rectangle {
-                height: 76px;
-                background: Theme.bg;
-                HorizontalLayout {
-                    padding: 16px;
-                    Rectangle { horizontal-stretch: 1; }
-                    Btn {
-                        max-width: 480px;
-                        horizontal-stretch: 1000;
-                        text: "Work in this folder";
-                        icon: Icons.check;
-                        clicked => { root.browse-open-here(); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-            }
-        }
+            main := Rectangle {
+                horizontal-stretch: 1;
 
-        // ---- sessions of a project ----
-        if root.page == "sessions": VerticalLayout {
-            TopBar {
-                title: root.project-name;
-                subtitle: root.project-path;
-                can-back: true;
-                back => { root.back(); }
-            }
-            Page {
-                Btn {
-                    text: "New chat";
-                    icon: Icons.add;
-                    clicked => { root.new-chat(); }
-                }
-                if root.sessions.length > 0: SectionTitle { text: "EARLIER SESSIONS"; }
-                for s in root.sessions: ListRow {
-                    icon: Icons.chat;
-                    icon-color: s.live ? Theme.mint : Theme.accent;
-                    title: s.title;
-                    subtitle: s.detail;
-                    clicked => { root.resume(s.id); }
-                }
-            }
-        }
-
-        // ---- chat ----
-        if root.page == "chat": VerticalLayout {
-            TopBar {
-                title: root.chat-title == "" ? root.project-name : root.chat-title;
-                subtitle: root.usage == "" ? root.project-path : root.usage;
-                can-back: true;
-                back => { root.back(); }
-                Rectangle {
-                    x: parent.width - self.width - 12px;
-                    y: (parent.height - self.height) / 2;
-                    width: mt.preferred-width + 26px;
-                    height: 32px;
-                    border-radius: 16px;
-                    background: mta.has-hover ? Theme.surface3 : Theme.surface2;
-                    visible: root.model != "";
-                    mt := Text {
-                        text: root.model;
-                        color: Theme.accent-hi;
-                        font-size: 12px;
-                        font-weight: 600;
-                        overflow: elide;
-                        max-width: root.desktop ? 260px : 130px;
-                    }
-                    mta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.model-menu = !root.model-menu;
-                            if root.model-menu { root.want-models(); }
+                // ---- computers ----
+                if root.page == "computers": Screen {
+                    VerticalLayout {
+                        if !root.wide: Rectangle {
+                            height: 60px;
+                            HorizontalLayout {
+                                padding-left: 18px;
+                                padding-right: 8px;
+                                spacing: 12px;
+                                Logo {
+                                    size: 32px;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: "Atom";
+                                    color: Theme.text;
+                                    font-size: Theme.fs-title + 2px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                IconBtn {
+                                    icon: Icons.settings;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.show-settings(); }
+                                }
+                            }
+                        }
+                        if root.wide: TopBar {
+                            title: "Computers";
+                            subtitle: "Where Atom runs your sessions";
+                        }
+                        Page {
+                            max-w: 640px;
+                            Section { text: "COMPUTERS"; }
+                            for c[i] in root.computers: ListRow {
+                                icon: c.local ? Icons.terminal : Icons.computer;
+                                icon-color: c.local ? Theme.mint : Theme.accent;
+                                title: c.name;
+                                subtitle: c.detail;
+                                badge: c.status == "online" ? "ONLINE" : c.status == "offline" ? "OFFLINE" : c.status == "unpaired" ? "PAIR AGAIN" : "";
+                                badge-color: c.status == "online" ? Theme.mint : c.status == "unpaired" ? Theme.warn : Theme.danger;
+                                working: c.status == "checking";
+                                trailing-icon: c.local ? Icons.chevron : Icons.delete;
+                                trailing-action: !c.local;
+                                clicked => { root.open-computer(i); }
+                                trailing-clicked => { root.remove-computer(i); }
+                            }
+                            if root.computers.length == (root.desktop ? 1 : 0): Hint {
+                                title: root.desktop ? "Use your other computers too" : "Use Atom from your phone";
+                                body: root.desktop ? "Start Atom on another computer with the command below, then add it with the address and code it prints. Tailscale or your local network both work." : "Atom runs on your computer. Start it there with the command below, then add that computer with the address and code it prints.";
+                                code: "atom serve";
+                                copy(t) => { root.copy-text(t); }
+                            }
+                            Btn {
+                                text: "Add a computer";
+                                icon: Icons.add;
+                                kind: "tonal";
+                                clicked => { root.add-computer(); }
+                            }
                         }
                     }
                 }
-            }
-            Rectangle {
-                vertical-stretch: 1;
-                chat := ChatList {
-                    items: root.items;
-                    busy: root.busy;
-                    status: root.status;
-                    toggle(i) => { root.toggle(i); }
-                }
-                if root.model-menu: Rectangle {
-                    x: parent.width - self.width - 12px;
-                    y: 4px;
-                    width: min(340px, parent.width - 24px);
-                    height: min(420px, parent.height - 16px);
-                    border-radius: 16px;
-                    background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    drop-shadow-blur: 24px;
-                    drop-shadow-color: #00000090;
-                    if root.models.length == 0: HorizontalLayout {
-                        alignment: center;
-                        spacing: 10px;
-                        Spinner { y: (parent.height - self.height) / 2; }
-                        Text { text: "Finding models…"; color: Theme.muted; vertical-alignment: center; }
-                    }
-                    ScrollView {
-                        VerticalLayout {
-                            padding: 6px;
-                            for m in root.models: Rectangle {
-                                height: 40px;
-                                border-radius: 10px;
-                                background: mta2.has-hover ? Theme.surface2 : transparent;
-                                Text {
-                                    x: 12px;
-                                    width: parent.width - 24px;
-                                    text: m;
-                                    color: m == root.model ? Theme.accent-hi : Theme.text;
-                                    font-weight: m == root.model ? 700 : 400;
-                                    font-size: 14px;
-                                    overflow: elide;
-                                    vertical-alignment: center;
-                                    height: parent.height;
+
+                // ---- pairing ----
+                if root.page == "pair": Screen {
+                    VerticalLayout {
+                        TopBar {
+                            title: "Add a computer";
+                            can-back: true;
+                            back => { root.back(); }
+                        }
+                        Page {
+                            max-w: 520px;
+                            Card {
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "1.  On the computer, run";
+                                        color: Theme.text;
+                                        font-size: Theme.fs-body;
+                                        font-weight: 600;
+                                    }
+                                    CodeLine {
+                                        text: "atom serve";
+                                        copy(t) => { root.copy-text(t); }
+                                    }
+                                    Text {
+                                        text: "2.  Enter the address and the one-time code it prints. The code works once, for 5 minutes.";
+                                        color: Theme.text;
+                                        font-size: Theme.fs-body;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
                                 }
-                                mta2 := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
+                            }
+                            Rectangle { height: 4px; }
+                            Field {
+                                label: "Address";
+                                icon: Icons.link;
+                                placeholder: "100.64.0.5:7477";
+                                text <=> root.pair-addr;
+                                mono: true;
+                            }
+                            Field {
+                                label: "Pairing code";
+                                icon: Icons.lock;
+                                placeholder: "8 letters";
+                                text <=> root.pair-code;
+                                mono: true;
+                                accepted => { root.do-pair(); }
+                            }
+                            if root.pair-error != "": Rectangle {
+                                border-radius: 12px;
+                                background: Theme.danger-soft;
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    spacing: 10px;
+                                    Icon {
+                                        d: Icons.fail-circle;
+                                        size: 18px;
+                                        color: Theme.danger;
+                                    }
+                                    Text {
+                                        text: root.pair-error;
+                                        color: Theme.danger;
+                                        wrap: word-wrap;
+                                        font-size: Theme.fs-md;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                            Btn {
+                                text: root.pair-busy ? "Pairing…" : "Pair";
+                                icon: root.pair-busy ? "" : Icons.link;
+                                // Not tied to the fields: a phone keyboard may still hold the text it is composing.
+                                enabled: !root.pair-busy;
+                                clicked => { root.do-pair(); }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                padding-top: 6px;
+                                Icon {
+                                    d: Icons.lock;
+                                    size: 16px;
+                                    color: Theme.faint;
+                                }
+                                Text {
+                                    text: "Paired devices get full access to that computer: its files, commands and model. The connection is signed with a key only the two of you know.";
+                                    color: Theme.faint;
+                                    font-size: Theme.fs-sm;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- projects of a computer ----
+                if root.page == "projects": Screen {
+                    VerticalLayout {
+                        TopBar {
+                            title: root.computer-name;
+                            subtitle: root.computer-detail;
+                            can-back: !root.wide;
+                            back => { root.back(); }
+                            IconBtn {
+                                icon: Icons.refresh;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.refresh(); }
+                            }
+                        }
+                        Page {
+                            if root.live.length > 0: Section { text: "RUNNING NOW"; }
+                            for s in root.live: ListRow {
+                                icon: Icons.chat;
+                                icon-color: Theme.mint;
+                                title: s.title == "" ? "New session" : s.title;
+                                subtitle: s.detail;
+                                working: s.busy;
+                                clicked => { root.attach(s.id); }
+                            }
+                            Section { text: "PROJECTS"; }
+                            if root.loading && root.projects.length == 0: SkeletonRows { count: 3; }
+                            for p in root.projects: ListRow {
+                                icon: Icons.folder;
+                                title: p.name;
+                                subtitle: p.path;
+                                mono-subtitle: true;
+                                clicked => { root.open-project(p.path); }
+                            }
+                            if root.projects.length == 0 && !root.loading: Text {
+                                text: "No projects with Atom sessions yet. Open a folder to start one.";
+                                color: Theme.muted;
+                                font-size: Theme.fs-md;
+                                wrap: word-wrap;
+                            }
+                            Btn {
+                                text: "Open a folder";
+                                icon: Icons.folder-open;
+                                kind: "tonal";
+                                clicked => { root.browse(""); }
+                            }
+                        }
+                    }
+                }
+
+                // ---- folder browser ----
+                if root.page == "browse": Screen {
+                    VerticalLayout {
+                        TopBar {
+                            title: "Choose a folder";
+                            subtitle: root.browse-path;
+                            mono-sub: true;
+                            can-back: true;
+                            back => { root.back(); }
+                        }
+                        Page {
+                            ListRow {
+                                icon: Icons.up;
+                                icon-color: Theme.muted;
+                                title: "..";
+                                subtitle: "Up one level";
+                                trailing-icon: "";
+                                clicked => { root.browse-up(); }
+                            }
+                            if root.loading && root.browse-dirs.length == 0: SkeletonRows { count: 4; }
+                            for d in root.browse-dirs: ListRow {
+                                icon: Icons.folder;
+                                icon-color: d.git ? Theme.mint : Theme.accent;
+                                title: d.name;
+                                badge: d.git ? "GIT" : "";
+                                clicked => { root.browse(d.path); }
+                            }
+                        }
+                        Rectangle {
+                            height: 76px;
+                            background: Theme.bg;
+                            Rectangle {
+                                y: 0;
+                                height: 1px;
+                                background: Theme.border;
+                            }
+                            HorizontalLayout {
+                                padding: 14px;
+                                Rectangle { horizontal-stretch: 1; }
+                                Btn {
+                                    max-width: 480px;
+                                    horizontal-stretch: 1000;
+                                    text: root.browse-git ? "Work in this repository" : "Work in this folder";
+                                    icon: Icons.check;
+                                    clicked => { root.browse-open-here(); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                }
+
+                // ---- a project: start a session or pick one ----
+                if root.page == "sessions": Screen {
+                    VerticalLayout {
+                        TopBar {
+                            title: root.project-name;
+                            subtitle: root.project-path;
+                            mono-sub: true;
+                            can-back: !root.wide;
+                            back => { root.back(); }
+                        }
+                        Page {
+                            max-w: 760px;
+                            Rectangle { height: root.wide ? 18px : 2px; }
+                            Text {
+                                text: "What should Atom do in " + root.project-name + "?";
+                                color: Theme.text;
+                                font-size: Theme.fs-title + 4px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+                            Rectangle { height: 4px; }
+                            Composer {
+                                toolbar: false;
+                                placeholder: "Describe a task…";
+                                auto: root.auto-approve;
+                                enter-sends: root.enter-sends;
+                                text <=> root.new-draft;
+                                init => {
+                                    if !Theme.touch { self.focus-input(); }
+                                }
+                                send(t) => { root.start-with(t); }
+                                auto-toggled(on) => { root.auto-approve = on; }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                Btn {
+                                    text: "Empty chat";
+                                    icon: Icons.add;
+                                    kind: "text";
+                                    small: true;
+                                    clicked => { root.new-chat(); }
+                                }
+                            }
+                            if root.sessions.length > 0 || root.session-filter != "": Section { text: "RECENT SESSIONS"; }
+                            if root.sessions.length > 6 || root.session-filter != "": Field {
+                                icon: Icons.search;
+                                placeholder: "Search sessions";
+                                text <=> root.session-filter;
+                                edited(t) => { root.filter-sessions(t); }
+                            }
+                            if !root.sessions-loaded && root.sessions.length == 0: SkeletonRows { count: 3; }
+                            if root.sessions-loaded && root.sessions.length == 0 && root.session-filter == "": Section { text: "START WITH"; }
+                            if root.sessions-loaded && root.sessions.length == 0 && root.session-filter == "": VerticalLayout {
+                                spacing: 8px;
+                                for g in root.suggestions: ListRow {
+                                    icon: Icons.sparkle;
+                                    title: g.title;
+                                    clicked => { root.start-with(g.prompt); }
+                                }
+                            }
+                            for s in root.sessions: ListRow {
+                                icon: Icons.chat;
+                                icon-color: s.live ? Theme.mint : Theme.accent;
+                                title: s.title;
+                                subtitle: s.detail;
+                                badge: s.live ? "LIVE" : "";
+                                clicked => { root.resume(s.id); }
+                            }
+                        }
+                    }
+                }
+
+                // ---- chat ----
+                if root.page == "chat": Screen {
+                    VerticalLayout {
+                        TopBar {
+                            title: root.chat-title == "" ? "New chat" : root.chat-title;
+                            subtitle: root.project-name + (root.usage == "" ? "" : "  ·  " + root.usage);
+                            can-back: !root.wide;
+                            back => { root.back(); }
+                            if root.ctx-pct > 0 && root.wide: HorizontalLayout {
+                                spacing: 6px;
+                                padding-right: 4px;
+                                alignment: center;
+                                CtxRing {
+                                    y: (parent.height - self.height) / 2;
+                                    pct: root.ctx-pct;
+                                }
+                                Text {
+                                    vertical-alignment: center;
+                                    text: round(root.ctx-pct * 100) + "%";
+                                    color: Theme.muted;
+                                    font-size: Theme.fs-sm;
+                                    font-weight: 500;
+                                }
+                            }
+                            if root.ctx-pct > 0 && !root.wide: Rectangle {
+                                width: 30px;
+                                CtxRing {
+                                    pct: root.ctx-pct;
+                                }
+                            }
+                            Chip {
+                                y: (parent.height - self.height) / 2;
+                                icon: Icons.sparkle;
+                                text: root.model-short == "" ? "Model" : root.model-short;
+                                dropdown: true;
+                                max-text: root.wide ? 220px : 110px;
+                                active: root.model-menu;
+                                clicked => { root.open-models(); }
+                            }
+                            IconBtn {
+                                icon: Icons.more;
+                                active: root.more-menu;
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    root.model-menu = false;
+                                    root.effort-menu = false;
+                                    root.more-menu = !root.more-menu;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            chat := ChatList {
+                                items: root.items;
+                                busy: root.busy;
+                                loaded: root.chat-loaded;
+                                where: root.project-name;
+                                suggestions: root.suggestions;
+                                toggle(i) => { root.toggle(i); }
+                                copy(t) => { root.copy-text(t); }
+                                open-url(u) => { root.open-url(u); }
+                                suggest(p) => {
+                                    root.send(p);
+                                    chat.to-bottom();
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            vertical-stretch: 0;
+                            padding-left: Theme.touch ? 10px : 16px;
+                            padding-right: self.padding-left;
+                            padding-bottom: Theme.touch ? 10px : 16px;
+                            Rectangle { horizontal-stretch: 1; }
+                            VerticalLayout {
+                                max-width: Theme.readable + 24px;
+                                horizontal-stretch: 1000;
+                                spacing: 8px;
+                                if root.busy && !root.asking: Activity {
+                                    status: root.status;
+                                    elapsed: root.elapsed;
+                                }
+                                if root.todos.length > 0: PlanPanel {
+                                    todos: root.todos;
+                                    done: root.todo-done;
+                                    current: root.todo-current;
+                                    open <=> root.plan-open;
+                                }
+                                if root.asking: AskCard {
+                                    summary: root.ask-summary;
+                                    preview: root.ask-preview;
+                                    lines: root.ask-lines;
+                                    danger: root.ask-danger;
+                                    input-mode: root.ask-input;
+                                    prompt: root.ask-summary;
+                                    options: root.ask-options;
+                                    answer(v) => { root.answer(v); }
+                                }
+                                if root.slash.length > 0: SlashMenu {
+                                    cmds: root.slash;
+                                    pick(c) => { root.slash-pick(c); }
+                                }
+                                composer := Composer {
+                                    init => {
+                                        if !Theme.touch { self.focus-input(); }
+                                    }
+                                    busy: root.busy;
+                                    enabled: root.alive;
+                                    enter-sends: root.enter-sends;
+                                    effort: root.effort;
+                                    auto: root.auto-approve;
+                                    text <=> root.draft;
+                                    send(t) => {
+                                        root.send(t);
+                                        chat.to-bottom();
+                                    }
+                                    stop => { root.stop(); }
+                                    edited(t) => { root.draft-edited(t); }
+                                    effort-clicked => {
                                         root.model-menu = false;
-                                        root.pick-model(m);
+                                        root.more-menu = false;
+                                        root.effort-menu = !root.effort-menu;
+                                    }
+                                    auto-toggled(on) => {
+                                        root.auto-approve = on;
+                                        root.set-auto(on);
+                                    }
+                                }
+                                if !root.alive: HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Icon {
+                                        d: Icons.info;
+                                        size: 15px;
+                                        color: Theme.danger;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    Text {
+                                        text: "This session has ended. Resume it from the project to carry on.";
+                                        color: Theme.danger;
+                                        font-size: Theme.fs-sm;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+
+                // ---- settings ----
+                if root.page == "settings": Screen {
+                    VerticalLayout {
+                        TopBar {
+                            title: "Settings";
+                            can-back: true;
+                            back => { root.back(); }
+                        }
+                        Page {
+                            max-w: 620px;
+                            Section { text: "APPEARANCE"; }
+                            Card {
+                                VerticalLayout {
+                                    SettingRow {
+                                        title: "Text size";
+                                        body: "For chats, lists and code.";
+                                    }
+                                    HorizontalLayout {
+                                        padding: 14px;
+                                        padding-top: 0;
+                                        Segmented {
+                                            horizontal-stretch: 1;
+                                            options: ["Small", "Default", "Large", "Larger"];
+                                            selected <=> root.text-size;
+                                            picked(i) => { root.set-text-size(i); }
+                                        }
+                                    }
+                                }
+                            }
+                            Section { text: "SESSIONS"; }
+                            Card {
+                                VerticalLayout {
+                                    SettingRow {
+                                        title: "Auto-approve in new sessions";
+                                        body: "Atom runs commands and edits files without asking first. Only for computers and projects you trust.";
+                                        Toggle {
+                                            y: (parent.height - self.height) / 2;
+                                            checked <=> root.auto-default;
+                                            toggled(on) => { root.set-auto-default(on); }
+                                        }
+                                    }
+                                    if root.desktop: Rectangle {
+                                        height: 1px;
+                                        background: Theme.border;
+                                    }
+                                    if root.desktop: SettingRow {
+                                        title: "Send with Enter";
+                                        body: "Shift+Enter starts a new line. When off, use the send button.";
+                                        Toggle {
+                                            y: (parent.height - self.height) / 2;
+                                            checked <=> root.enter-sends;
+                                            toggled(on) => { root.set-enter-sends(on); }
+                                        }
+                                    }
+                                }
+                            }
+                            Section { text: "COMPUTERS"; }
+                            ListRow {
+                                icon: Icons.computer;
+                                title: "Computers";
+                                subtitle: root.computers.length == 1 ? "1 computer" : root.computers.length + " computers";
+                                clicked => { root.show-computers(); }
+                            }
+                            if root.desktop: Section { text: "KEYBOARD"; }
+                            if root.desktop: Card {
+                                VerticalLayout {
+                                    padding: 14px;
+                                    padding-left: 16px;
+                                    spacing: 8px;
+                                    for k in [
+                                        { key: "Ctrl+N", what: "New chat in this project" },
+                                        { key: "Ctrl+K", what: "Switch model" },
+                                        { key: "Esc", what: "Stop Atom, or close a menu" },
+                                        { key: "Ctrl+,", what: "Settings" },
+                                    ]: HorizontalLayout {
+                                        spacing: 12px;
+                                        Rectangle {
+                                            width: 70px;
+                                            height: 24px;
+                                            border-radius: 6px;
+                                            background: Theme.surface3;
+                                            Text {
+                                                text: k.key;
+                                                color: Theme.text2;
+                                                font-family: Theme.mono;
+                                                font-size: Theme.fs-xs;
+                                            }
+                                        }
+                                        Text {
+                                            text: k.what;
+                                            color: Theme.muted;
+                                            font-size: Theme.fs-md;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                            Section { text: "ABOUT"; }
+                            Card {
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 14px;
+                                        Logo { size: 48px; }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text {
+                                                text: "Atom " + root.version;
+                                                color: Theme.text;
+                                                font-size: Theme.fs-lg;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: "github.com/riz3y0/atom";
+                                                color: Theme.mint;
+                                                font-size: Theme.fs-sm;
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.open-url("https://github.com/riz3y0/atom"); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "A coding agent that runs on your computer. This app starts and follows its sessions, from this computer or from your phone.";
+                                        color: Theme.muted;
+                                        font-size: Theme.fs-md;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        AboutSlint { max-width: 260px; }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-            VerticalLayout {
-                vertical-stretch: 0;
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-bottom: 12px;
-                padding-top: 4px;
-                spacing: 8px;
-                HorizontalLayout {
-                    Rectangle { horizontal-stretch: 1; }
-                    VerticalLayout {
-                        max-width: 820px;
-                        horizontal-stretch: 1000;
-                        spacing: 8px;
-                        if root.asking: AskCard {
-                            summary: root.ask-summary;
-                            preview: root.ask-preview;
-                            danger: root.ask-danger;
-                            input-mode: root.ask-input;
-                            prompt: root.ask-summary;
-                            options: root.ask-options;
-                            answer(v) => { root.answer(v); }
-                        }
-                        composer := Composer {
-                            init => { if root.desktop { self.focus-input(); } }
-                            busy: root.busy;
-                            enabled: root.alive;
-                            desktop: root.desktop;
-                            text <=> root.draft;
-                            send(t) => {
-                                root.send(t);
-                                chat.to-bottom();
-                            }
-                            stop => { root.stop(); }
-                        }
+
+                // ---- menus over the chat ----
+                if root.model-menu || root.effort-menu || root.more-menu: Rectangle {
+                    background: root.wide ? transparent : Theme.scrim;
+                    TouchArea {
+                        clicked => { root.close-menus(); }
+                    }
+                }
+                if root.model-menu: ModelMenu {
+                    x: root.wide ? parent.width - self.width - 12px : 8px;
+                    y: root.wide ? 60px : parent.height - self.height - 8px;
+                    width: root.wide ? 380px : parent.width - 16px;
+                    height: min(self.want, root.wide ? min(520px, parent.height - 80px) : parent.height * 0.75);
+                    models: root.models;
+                    searching: root.models-searching;
+                    filter <=> root.model-filter;
+                    filter-changed(t) => { root.filter-models(t); }
+                    pick(m) => {
+                        root.model-menu = false;
+                        root.pick-model(m);
+                    }
+                }
+                if root.effort-menu: Popover {
+                    x: root.wide ? max(16px, (parent.width - Theme.readable) / 2) : 10px;
+                    y: parent.height - self.height - (Theme.touch ? 120px : 112px);
+                    width: 240px;
+                    height: el.preferred-height;
+                    el := VerticalLayout {
+                        padding: 6px;
                         HorizontalLayout {
-                            spacing: 8px;
-                            padding-left: 8px;
-                            Switch {
-                                text: "Auto-approve";
-                                checked <=> root.auto-approve;
-                                toggled => { root.set-auto(self.checked); }
+                            padding: 8px;
+                            Text {
+                                text: "Reasoning effort";
+                                color: Theme.muted;
+                                font-size: Theme.fs-xs;
+                                font-weight: 700;
                             }
-                            Rectangle { horizontal-stretch: 1; }
-                            if !root.alive: Text {
-                                text: "This session has ended";
-                                color: Theme.danger;
-                                font-size: 12px;
-                                vertical-alignment: center;
+                        }
+                        for o in [
+                            { v: "default", h: "the model's own" },
+                            { v: "low", h: "fastest" },
+                            { v: "medium", h: "" },
+                            { v: "high", h: "" },
+                            { v: "xhigh", h: "" },
+                            { v: "max", h: "slowest, most thorough" },
+                        ]: MenuItem {
+                            icon: Icons.speed;
+                            text: o.v;
+                            hint: o.h;
+                            checked: o.v == root.effort || (o.v == "default" && root.effort == "");
+                            clicked => {
+                                root.effort-menu = false;
+                                root.pick-effort(o.v);
                             }
                         }
                     }
-                    Rectangle { horizontal-stretch: 1; }
                 }
-            }
-        }
-
-        // ---- about ----
-        if root.page == "about": VerticalLayout {
-            TopBar {
-                title: "About";
-                can-back: true;
-                back => { root.back(); }
-            }
-            Page {
-                max-w: 560px;
-                HorizontalLayout {
-                    alignment: center;
-                    Logo { size: 96px; }
-                }
-                Text {
-                    text: "Atom " + root.version;
-                    color: Theme.text;
-                    font-size: 22px;
-                    font-weight: 800;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: "A coding agent that runs on your computer. This app starts and follows its sessions, from this computer or from your phone.";
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: "github.com/riz3y0/atom";
-                    color: Theme.mint;
-                    horizontal-alignment: center;
-                }
-                Rectangle { height: 12px; }
-                HorizontalLayout {
-                    alignment: center;
-                    AboutSlint { max-width: 320px; }
+                if root.more-menu: Popover {
+                    x: parent.width - self.width - 12px;
+                    y: Theme.touch ? 62px : 58px;
+                    width: 280px;
+                    height: ml.preferred-height;
+                    ml := VerticalLayout {
+                        padding: 6px;
+                        if root.usage != "": HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+                            CtxRing { pct: root.ctx-pct; }
+                            Text {
+                                text: root.usage;
+                                color: Theme.muted;
+                                font-size: Theme.fs-sm;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        MenuItem {
+                            icon: Icons.compress;
+                            text: "Compact the context";
+                            clicked => {
+                                root.more-menu = false;
+                                root.compact();
+                            }
+                        }
+                        MenuItem {
+                            icon: Icons.copy;
+                            text: "Copy session ID";
+                            clicked => {
+                                root.more-menu = false;
+                                root.copy-session-id();
+                            }
+                        }
+                        MenuItem {
+                            icon: Icons.delete;
+                            text: "Clear the conversation";
+                            danger: true;
+                            clicked => {
+                                root.more-menu = false;
+                                root.clear-chat();
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    }
     if root.loading && root.page != "chat": Rectangle {
         x: (parent.width - self.width) / 2;
         y: parent.height - self.height - 24px - root.inset-bottom;
-        width: 120px;
-        height: 34px;
-        border-radius: 17px;
-        background: Theme.surface2;
+        width: 122px;
+        height: 36px;
+        border-radius: 18px;
+        background: Theme.surface3;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000080;
         HorizontalLayout {
             alignment: center;
-            spacing: 8px;
+            spacing: 9px;
             Spinner { y: (parent.height - self.height) / 2; }
-            Text { text: "Loading"; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+            Text {
+                text: "Loading";
+                color: Theme.text2;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.confirm-open: Rectangle {
+        background: Theme.scrim;
+        TouchArea {
+            clicked => { root.confirm-open = false; }
+        }
+        Popover {
+            width: min(parent.width - 32px, 420px);
+            height: cl.preferred-height;
+            cl := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.confirm-title;
+                    color: Theme.text;
+                    font-size: Theme.fs-lg;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.confirm-body;
+                    color: Theme.muted;
+                    font-size: Theme.fs-md;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    padding-top: 8px;
+                    spacing: 8px;
+                    alignment: end;
+                    Btn {
+                        text: "Cancel";
+                        kind: "text";
+                        clicked => { root.confirm-open = false; }
+                    }
+                    Btn {
+                        text: root.confirm-label;
+                        kind: "danger";
+                        clicked => {
+                            root.confirm-open = false;
+                            root.confirm-ok();
+                        }
+                    }
+                }
+            }
         }
     }
 
     if root.toast != "": Rectangle {
+        property <bool> shown: false;
+        init => { shown = true; }
         x: (parent.width - self.width) / 2;
-        y: root.inset-top + 70px;
-        width: min(parent.width - 32px, tt.preferred-width + 36px);
-        height: tt.preferred-height + 22px;
+        y: shown ? root.inset-top + 14px : root.inset-top - 10px;
+        opacity: shown ? 1 : 0;
+        animate y, opacity { duration: Theme.medium; easing: ease-out; }
+        width: min(parent.width - 32px, tl.preferred-width + 8px, 560px);
+        height: tl.preferred-height;
         border-radius: 14px;
-        background: #3a2427;
+        background: Theme.surface3;
         border-width: 1px;
-        border-color: Theme.danger.with-alpha(0.5);
-        tt := Text {
-            x: 18px;
-            width: parent.width - 36px;
-            text: root.toast;
-            color: Theme.danger;
-            font-size: 14px;
-            wrap: word-wrap;
-            vertical-alignment: center;
+        border-color: root.toast-kind == "error" ? Theme.danger.with-alpha(0.5) : Theme.border-hi;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: #000000a0;
+        tl := HorizontalLayout {
+            padding: 12px;
+            padding-left: 14px;
+            padding-right: 16px;
+            spacing: 10px;
+            Icon {
+                d: root.toast-kind == "error" ? Icons.fail-circle : root.toast-kind == "ok" ? Icons.ok-circle : Icons.info;
+                size: 18px;
+                color: root.toast-kind == "error" ? Theme.danger : root.toast-kind == "ok" ? Theme.mint : Theme.accent;
+            }
+            Text {
+                text: root.toast;
+                color: Theme.text;
+                font-size: Theme.fs-md;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                max-width: 500px;
+            }
         }
     }
 }

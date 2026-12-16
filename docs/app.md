@@ -2,8 +2,9 @@
 
 The Atom app starts and follows Atom sessions on your computers. It runs on Linux, macOS and Windows, on Android phones and tablets, and on iPhone and iPad. It's one Rust codebase in `apps/atom-app`, with a [Slint](https://slint.dev) interface.
 
-![Desktop: computers and projects](img/desktop-home.png)
-![Desktop: a session](img/desktop-chat.png)
+![Desktop: a project](img/desktop-home.png)
+![Desktop: approving an edit](img/desktop-approve.png)
+![Desktop: a finished reply](img/desktop-chat.png)
 
 <p><img src="img/android-pair.png" width="260" alt="Android: pairing"> <img src="img/android-chat.png" width="260" alt="Android: a session"> <img src="img/ios-home.png" width="260" alt="iPhone: start screen"></p>
 
@@ -35,11 +36,16 @@ The phone and the computer must reach each other: the same Wi-Fi or both on Tail
 ## Using it
 
 - **Running now** lists sessions that are open on the computer. Open one to follow it. It keeps running if you leave the chat or close the app.
-- **Projects** are folders where Atom has worked. **Open a folder** browses the computer and starts work anywhere.
+- **Projects** are folders where Atom has worked. **Open a folder** browses the computer and starts work anywhere. A project's page starts a task straight away, lists its past sessions (with search once there are many) and suggests a first task in a new folder.
+- On a wide window the sidebar keeps the computer switcher, running sessions, projects and the open project's recent chats in view. On a phone, pages slide in and **Back** returns.
 - In a chat, type a request and press **Enter** on desktop (**Shift+Enter** adds a new line) or the send button on a phone. While Atom works, the button stops the turn. A message you send meanwhile runs after the current turn.
-- Approve or deny commands and edits in the card above the input. **Always** stops asking for this session, as does the **Auto-approve** switch.
-- Tap a tool call to see its output. Tap the model name at the top to switch models. `/model NAME`, `/effort LEVEL`, `/compact` and `/clear` also work.
-- **Back** on Android, and **Esc** on desktop, go back a page.
+- Replies render Markdown: headings, lists, tables, quotes, links and syntax-highlighted code blocks, each with a **Copy** button. The model's reasoning folds into a **Thought for N s** row you can open.
+- Tool calls show as cards: edits and new files with their line counts and a numbered diff, commands with their output. Tap a card to open it.
+- Approve or deny commands and edits in the card above the input; edits show the exact diff first. **Always** stops asking for this session, as does the **Auto-approve** chip.
+- When Atom makes a plan, the **Plan** panel above the input shows progress and the current step.
+- The ring at the top shows how full the context is; the **⋮** menu has token use, **Compact the context**, **Copy session ID** and **Clear the conversation**. Tap the model name to search and switch models; **Effort** sets the reasoning effort. Type `/` for commands: `/model`, `/effort`, `/compact`, `/clear`, `/stop`, `/auto`.
+- **Settings** has the text size, auto-approve for new sessions and (on desktop) whether Enter sends.
+- Desktop shortcuts: **Ctrl+N** new chat, **Ctrl+K** models, **Ctrl+,** settings, **Esc** closes a menu, stops a turn or goes back.
 
 ## Build it yourself
 
@@ -75,8 +81,12 @@ The app speaks a small JSON protocol over HTTP, under `/app/` on the `atom serve
 | `/app/cmd` | `{sid, op, …}` | `cancel`, `auto`, `model`, `effort`, `compact`, `clear`, `resume`, `models`, `history` |
 | `/app/close` | `{sid}` | ends a session |
 
+Events are JSON objects named by `ev`: streamed `text` and `reasoning`, `tool` and `call` (a tool call starting, or waiting for approval or its turn, with `id`, `name` and a one-line `summary`; edits also carry `input`: `{path, content}` for `write`, `{path, old_string, new_string, edits}` for `edit`, `{diff}` for `patch`, each string cut at 16 KB, so the app can draw the diff), `tail` and `tool_out` (output so far and the result), `ask` and `input` (approvals and questions), `todos`, `stats`, `state`, `models`, `session` (the history, its tool entries with the same `input`), `done` and `idle`.
+
 Each session runs in its own `atom __app_worker` process in the project folder, so a crash in one doesn't take down the server or the others. The server keeps the last 100,000 events of each session. A client that falls further behind gets `reset` and a fresh history.
 
 ## Licence
 
 The interface uses Slint under its [Royalty-free licence](https://slint.dev/terms-and-conditions#royalty-free), which is why the About page shows the Slint badge.
+
+The app bundles the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) fonts, both under the SIL Open Font License (`apps/atom-app/fonts/OFL-*.txt`).
