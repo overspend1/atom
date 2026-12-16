@@ -236,7 +236,7 @@ jobs:
           xcrun simctl install "$dev" "$app"
           xcrun simctl launch "$dev" dev.atom.app
           sleep 15
-          xcrun simctl screenshot "$dev" ios-simulator.png
+          xcrun simctl io "$dev" screenshot ios-simulator.png
           xcrun simctl spawn "$dev" launchctl list | grep -q dev.atom.app
       - uses: actions/upload-artifact@v4
         with:
