@@ -6872,7 +6872,8 @@ print(sorted(v.strip() for v in r.values()))
     #[cfg(unix)]
     fn job_check_returns_immediately_while_running() {
         let c = ctx();
-        let (_, out) = go("bash", json!({"command": "echo first; sleep 30", "background": true}), &c);
+        // The output ("4200ok") doesn't appear in the command line the check repeats.
+        let (_, out) = go("bash", json!({"command": "echo $((6*7))00ok; sleep 30", "background": true}), &c);
         let id = job_id(&out);
         let t = Instant::now();
         let (ok, out2) = go("job", json!({"id": id}), &c);
@@ -6880,7 +6881,14 @@ print(sorted(v.strip() for v in r.values()))
         // Far below the job's 30 s, with room for emulated CPUs (qemu-user in CI).
         assert!(t.elapsed() < Duration::from_secs(10), "job check blocked for {:?}", t.elapsed());
         assert!(out2.contains("running"), "{out2}");
-        assert!(out2.contains("first"), "already-printed output must come back: {out2}");
+        // On a slow (emulated) CPU the echo may not have run yet: check again until it has.
+        let mut seen = out2.contains("4200ok");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !seen && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            seen = go("job", json!({"id": id}), &c).1.contains("4200ok");
+        }
+        assert!(seen, "already-printed output must come back");
         // Nothing new since the last check is said in as many words.
         let (_, out3) = go("job", json!({"id": id}), &c);
         assert!(out3.contains("no new output"), "{out3}");
