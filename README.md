@@ -24,6 +24,8 @@ Prebuilt for Linux x64, ARM64, ARMv7 and RISC-V (static, any distro), macOS Appl
 
 Run and follow Atom sessions from a window on your desktop, or from your phone while Atom works on your computer. The app is for Linux, macOS, Windows, Android and iOS, written in Rust. Desktop downloads include the `atom` command. On a phone, run `atom serve` on the computer and pair with the code it prints. See the [app guide](docs/app.md).
 
+<p><img src="docs/img/desktop-chat.png" height="300" alt="Atom app on Linux"> <img src="docs/img/android-chat.png" height="300" alt="Atom app on Android"> <img src="docs/img/ios-home.png" height="300" alt="Atom app on iPhone"></p>
+
 ## Models
 
 Use GPT, Claude, Gemini, DeepSeek, or a local model through Ollama or LM Studio. Run `atom models` to see what’s available on your machine. Type `/model` inside Atom to switch.

@@ -2,6 +2,11 @@
 
 The Atom app starts and follows Atom sessions on your computers. It runs on Linux, macOS and Windows, on Android phones and tablets, and on iPhone and iPad. It's one Rust codebase in `apps/atom-app`, with a [Slint](https://slint.dev) interface.
 
+![Desktop: computers and projects](img/desktop-home.png)
+![Desktop: a session](img/desktop-chat.png)
+
+<p><img src="img/android-pair.png" width="260" alt="Android: pairing"> <img src="img/android-chat.png" width="260" alt="Android: a session"> <img src="img/ios-home.png" width="260" alt="iPhone: start screen"></p>
+
 Atom itself always runs on a computer. The app is a window onto it:
 
 - **On a desktop**, “This computer” starts `atom serve --local` in the background and runs sessions in your own folders. The desktop downloads include the `atom` command, so this works on first start.
