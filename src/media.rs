@@ -27,7 +27,74 @@ pub fn tool_output(path: &Path, data: &[u8], kind: &str) -> Result<String, Strin
     if data.len() > max {
         return Err(format!("{} is {} KB, over the {} MB limit for {kind}", path.display(), data.len() >> 10, max >> 20));
     }
+    check(kind, data).map_err(|e| format!("{}: {e}; not attached", path.display()))?;
     Ok(format!("{MARK}{kind}\n{}", path.display()))
+}
+
+/// Largest image side providers accept.
+const MAX_SIDE: u32 = 8000;
+
+/// Structural check of an image's header, so a corrupt or truncated file is
+/// refused here instead of poisoning every later request with a provider 400.
+pub fn check(kind: &str, d: &[u8]) -> Result<(), String> {
+    let be32 = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let le16 = |i: usize| d.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32);
+    let le24 = |i: usize| d.get(i..i + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0]));
+    let dims = match kind {
+        "application/pdf" => return if d.windows(5).rev().take(2048).any(|w| w == b"%%EOF") { Ok(()) } else { Err("truncated PDF (no %EOF)".into()) },
+        "image/png" => {
+            if d.get(12..16) != Some(b"IHDR") {
+                return Err("invalid PNG header".into());
+            }
+            if d.len() < 12 || &d[d.len() - 8..d.len() - 4] != b"IEND" {
+                return Err("truncated PNG (no IEND chunk)".into());
+            }
+            be32(16).zip(be32(20))
+        }
+        "image/jpeg" => {
+            let mut i = 2;
+            let mut found = None;
+            while i + 9 < d.len() {
+                if d[i] != 0xFF {
+                    break;
+                }
+                let m = d[i + 1];
+                if m == 0xFF {
+                    i += 1;
+                    continue;
+                }
+                let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+                if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+                    let h = u16::from_be_bytes([d[i + 5], d[i + 6]]) as u32;
+                    let w = u16::from_be_bytes([d[i + 7], d[i + 8]]) as u32;
+                    found = Some((w, h));
+                    break;
+                }
+                if m == 0xDA || len < 2 {
+                    break;
+                }
+                i += 2 + len;
+            }
+            found
+        }
+        "image/gif" => le16(6).zip(le16(8)),
+        "image/webp" => match d.get(12..16) {
+            Some(b"VP8 ") => le16(26).zip(le16(28)).map(|(w, h)| (w & 0x3FFF, h & 0x3FFF)),
+            Some(b"VP8L") => be32(21).map(|_| {
+                let b = u32::from_le_bytes([d[21], d[22], d[23], d[24]]);
+                ((b & 0x3FFF) + 1, ((b >> 14) & 0x3FFF) + 1)
+            }),
+            Some(b"VP8X") => le24(24).zip(le24(27)).map(|(w, h)| (w + 1, h + 1)),
+            _ => None,
+        },
+        _ => return Err(format!("unsupported media type {kind}")),
+    };
+    match dims {
+        None => Err(format!("corrupt {kind} (no readable dimensions)")),
+        Some((w, h)) if w == 0 || h == 0 => Err(format!("corrupt {kind} ({w}x{h})")),
+        Some((w, h)) if w > MAX_SIDE || h > MAX_SIDE => Err(format!("{w}x{h} image is over the {MAX_SIDE}px side limit")),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Short human description of a marked output (for the UI and transcript).
@@ -64,6 +131,7 @@ pub fn block(kind: &str, path: &str) -> Option<Value> {
         return None;
     }
     let data = std::fs::read(path).ok()?;
+    check(kind, &data).ok()?;
     let source = json!({"type": "base64", "media_type": kind, "data": base64(&data)});
     Some(if kind == "application/pdf" {
         json!({"type": "document", "source": source})
@@ -249,8 +317,15 @@ mod tests {
         let d = std::env::temp_dir().join(format!("atom-media-edge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub dir")).unwrap();
-        std::fs::write(d.join("shot.png"), [0x89, b'P', b'N', b'G', 0, 0, 0, 0]).unwrap();
-        std::fs::write(d.join("sub dir/pic.jpg"), [0xFF, 0xD8, 0xFF, 0]).unwrap();
+        // Minimal structurally valid 1x1 PNG and JPEG headers (`check` refuses junk).
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        let jpg = [0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xD9];
+        std::fs::write(d.join("shot.png"), &png).unwrap();
+        std::fs::write(d.join("sub dir/pic.jpg"), jpg).unwrap();
         // Oversized image (> MAX_IMAGE = 5 MB) must be skipped cleanly.
         let mut huge = vec![0x89, b'P', b'N', b'G'];
         huge.resize(MAX_IMAGE + 1024, 0);
@@ -268,8 +343,12 @@ mod tests {
         assert_eq!(m2[0].1, "image/png");
 
         // Multi-media tool_content and describe.
-        let m1 = tool_output(&d.join("shot.png"), &[0x89, b'P', b'N', b'G'], "image/png").unwrap();
-        let m2 = tool_output(&d.join("sub dir/pic.jpg"), &[0xFF, 0xD8, 0xFF], "image/jpeg").unwrap();
+        let m1 = tool_output(&d.join("shot.png"), &png, "image/png").unwrap();
+        let m2 = tool_output(&d.join("sub dir/pic.jpg"), &jpg, "image/jpeg").unwrap();
+        // Corrupt or truncated images are refused instead of attached.
+        assert!(tool_output(&d.join("shot.png"), &[0x89, b'P', b'N', b'G'], "image/png").is_err());
+        assert!(tool_output(&d.join("shot.png"), &png[..png.len() - 12], "image/png").is_err());
+        assert!(tool_output(&d.join("sub dir/pic.jpg"), &[0xFF, 0xD8, 0xFF], "image/jpeg").is_err());
         let combined = format!("{m1}\n{m2}\nextra text");
         assert!(describe(&combined).unwrap().contains("2 media files"));
         let content = tool_content(combined);

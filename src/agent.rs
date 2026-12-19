@@ -3876,6 +3876,16 @@ impl Agent {
                             continue;
                         }
                     }
+                    // The provider refused an attachment (corrupt, unsupported
+                    // or oversized image/PDF). It would fail every later request
+                    // too, so drop the attachments and retry instead of wedging.
+                    if media_rejected(&e) {
+                        let n = strip_all_media(&mut self.msgs);
+                        if n > 0 {
+                            emit(Ev::Info(format!("provider rejected an attachment; removed {n} image/document block(s) and retrying")));
+                            continue;
+                        }
+                    }
                     // Past the model's real window, which the provider didn't
                     // report: learn it, compact what fits and carry on.
                     if !overflowed && overflow(&e) {
@@ -6269,6 +6279,34 @@ fn model_rejected(e: &str) -> bool {
         && (e.starts_with("HTTP 404") || ["not found", "not available", "does not exist", "unknown", "invalid", "unsupported", "not supported", "no such", "not allowed", "no access"].iter().any(|p| l.contains(p)))
 }
 
+/// A provider 400 blaming an image or document attachment.
+fn media_rejected(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.starts_with("http 400")
+        && ["image", "pdf", "document", "media"].iter().any(|p| l.contains(p))
+        && ["could not process", "invalid image", "invalid base64", "invalid pdf", "unsupported", "not supported", "exceed", "too large", "dimensions", "corrupt", "failed to", "unable to"].iter().any(|p| l.contains(p))
+}
+
+/// Replace every image/document block (top level or inside tool results)
+/// with a text note; returns how many were removed.
+fn strip_all_media(msgs: &mut [Value]) -> usize {
+    let is_media = |v: &Value| matches!(v["type"].as_str(), Some("image" | "document"));
+    let stub = || json!({"type": "text", "text": "[attachment removed: the provider rejected it]"});
+    let mut n = 0;
+    for blk in msgs.iter_mut().filter_map(|m| m["content"].as_array_mut()).flatten() {
+        if is_media(blk) {
+            *blk = stub();
+            n += 1;
+        } else if let Some(parts) = blk["content"].as_array_mut() {
+            for p in parts.iter_mut().filter(|p| is_media(p)) {
+                *p = stub();
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// A provider error saying the request is longer than the model's window.
 fn overflow(e: &str) -> bool {
     let e = e.to_lowercase();
@@ -7045,6 +7083,20 @@ mod tests {
             assert_eq!(window_in(e), Some(w), "{e}");
         }
         assert!(!overflow("HTTP 429: rate limited"));
+    }
+
+    #[test]
+    fn rejected_media_is_stripped() {
+        let e = r#"HTTP 400: {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0.image.source.base64: Could not process image"}}"#;
+        assert!(media_rejected(e));
+        assert!(!media_rejected("HTTP 429: rate limited"));
+        let img = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+        let mut msgs = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}, img.clone()]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": [img]}]}),
+        ];
+        assert_eq!(strip_all_media(&mut msgs), 2);
+        assert_eq!(strip_all_media(&mut msgs), 0);
     }
 
     /// Tests with a main agent share the global background-work registry
