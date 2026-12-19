@@ -23,7 +23,7 @@ use crossterm::terminal::{
 use crossterm::{cursor, queue};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -632,6 +632,7 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
     ui.live = Some(live_cfg);
     ui.pending_model = pending_model;
     ui.git_branch = branch;
+    ui.notify_terminal = true;
     ui.todos = todos;
     ui.checkpoints = checkpoints;
     ui.evidence = verified;
@@ -1198,6 +1199,12 @@ struct Ui {
     boot_at: Instant,
     /// Auto-dismissing status micro-toast `(message, shown_at, is_warn)`.
     toast: Option<(String, Instant, bool)>,
+    /// Pasted blocks and images held behind short placeholders in the input.
+    pastes: HashMap<String, String>,
+    images: HashMap<String, String>,
+    next_image: usize,
+    /// Emit a terminal/desktop alert when the agent is waiting on the user.
+    notify_terminal: bool,
     /// Double-Esc quick rewind window when idle with checkpoints.
     esc_rewind_at: Option<Instant>,
     /// Popup menu slide-open transition timer & active menu category.
@@ -1303,6 +1310,10 @@ impl Ui {
             ctrl_c_at: None,
             boot_at: Instant::now(),
             toast: None,
+            pastes: HashMap::new(),
+            images: HashMap::new(),
+            next_image: 1,
+            notify_terminal: false,
             esc_rewind_at: None,
             menu_open_at: None,
             menu_kind: 0,
@@ -1823,7 +1834,15 @@ impl Ui {
                 self.ctrl_c_at = None;
                 self.clear_rewind_hint();
                 let clean = sanitize_paste(&s);
-                self.splice_input(&clean);
+                let body = clean.trim_end_matches('\n');
+                let lines = body.lines().count().max(1);
+                let chars = body.chars().count();
+                if chars > 400 || (clean.contains('\n') && (lines >= 3 || chars > 200)) {
+                    let tok = self.store_paste(body);
+                    self.insert_token(&tok);
+                } else {
+                    self.splice_input(&clean);
+                }
             }
             Msg::Term(Event::Mouse(m)) if self.panel.is_some() => {
                 let key = match m.kind {
@@ -1902,13 +1921,10 @@ impl Ui {
                 if self.reply.is_some() {
                     return;
                 }
-                let formatted = if path.contains(char::is_whitespace) {
-                    format!("\"{path}\"")
-                } else {
-                    path
-                };
-                let lead = if self.cur > 0 && self.input[self.cur - 1] != ' ' { " " } else { "" };
-                self.splice_input(&format!("{lead}{formatted} "));
+                self.ctrl_c_at = None;
+                self.clear_rewind_hint();
+                let tok = self.store_image(path);
+                self.insert_token(&tok);
             }
             Msg::ImagePasted(Err(e)) => self.note(e),
             Msg::Enhanced(draft, res) => self.enhanced(draft, res),
@@ -2018,6 +2034,7 @@ impl Ui {
                 self.panel = None;
                 self.status = "waiting for approval".into();
                 self.ask = Some(AskPrompt { req, tx, shown_at: Instant::now(), scroll: 0, sel: 0 });
+                self.notify_user("atom · approval needed", "the model is waiting for your approval");
             }
             Ev::Input { prompt, options, tx } => {
                 self.panel = None;
@@ -2026,6 +2043,13 @@ impl Ui {
                     self.status = "waiting for your input".into();
                     self.set_aside = (std::mem::take(&mut self.input), self.cur);
                     self.cur = 0;
+                    let preview = sanitize_raw(rp.prompt.lines().next().unwrap_or("").trim());
+                    let body = if preview.is_empty() {
+                        "the model is asking you a question".to_string()
+                    } else {
+                        format!("the model asks: {}", trunc(&preview, 100))
+                    };
+                    self.notify_user("atom · question", &body);
                     self.reply = Some(rp);
                 } else {
                     self.reply_queue.push_back(rp);
@@ -2740,6 +2764,85 @@ impl Ui {
         self.on_input_changed();
     }
 
+    /// Store a pasted block under a `[ pasted N lines ]` placeholder token.
+    fn store_paste(&mut self, text: &str) -> String {
+        let n = text.lines().count().max(1);
+        let word = if n == 1 { "line" } else { "lines" };
+        let mut tok = format!("[ pasted {n} {word} ]");
+        let mut k = 2;
+        while self.pastes.contains_key(&tok) {
+            tok = format!("[ pasted {n} {word} #{k} ]");
+            k += 1;
+        }
+        self.pastes.insert(tok.clone(), text.to_string());
+        tok
+    }
+
+    /// Store a pasted image path under a `[ Image N ]` placeholder token.
+    fn store_image(&mut self, path: String) -> String {
+        let tok = format!("[ Image {} ]", self.next_image);
+        self.next_image += 1;
+        let formatted = if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path };
+        self.images.insert(tok.clone(), formatted);
+        tok
+    }
+
+    /// Insert a placeholder token at the cursor with spacing around it.
+    fn insert_token(&mut self, tok: &str) {
+        let lead = if self.cur > 0 && !matches!(self.input[self.cur - 1], ' ' | '\n') { " " } else { "" };
+        self.splice_input(&format!("{lead}{tok} "));
+    }
+
+    /// Expand placeholder tokens back to their full pasted text or image path.
+    fn expand_tokens(&self, s: &str) -> String {
+        if self.pastes.is_empty() && self.images.is_empty() {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while let Some(rel) = s[i..].find('[') {
+            let at = i + rel;
+            out.push_str(&s[i..at]);
+            let rest = &s[at..];
+            let hit = self
+                .pastes
+                .iter()
+                .chain(self.images.iter())
+                .find(|(tok, _)| rest.starts_with(tok.as_str()));
+            if let Some((tok, val)) = hit {
+                out.push_str(val);
+                i = at + tok.len();
+            } else {
+                out.push('[');
+                i = at + 1;
+            }
+        }
+        out.push_str(&s[i..]);
+        out
+    }
+
+    /// Alert the user that the agent is blocked on them: in-app toast plus a
+    /// terminal bell/OSC notification and a desktop notification when available.
+    fn notify_user(&mut self, title: &str, body: &str) {
+        self.show_toast(format!("🔔 {body}"), true);
+        if !self.notify_terminal {
+            return;
+        }
+        let clean: String = body.chars().map(|c| if c.is_control() { ' ' } else { c }).take(140).collect();
+        use std::io::Write;
+        let mut o = std::io::stdout();
+        let _ = write!(o, "\x07\x1b]777;notify;{title};{clean}\x07\x1b]9;{title}: {clean}\x07");
+        let _ = o.flush();
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args(["-a", "atom", title, &clean])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+
     fn splice_input(&mut self, s: &str) {
         let chars: Vec<char> = s.chars().collect();
         if chars.is_empty() {
@@ -2912,10 +3015,11 @@ impl Ui {
 
     fn remember(&mut self, t: &str) {
         if self.hist.last().is_none_or(|l| l != t) {
+            let stored = self.expand_tokens(t);
             self.hist.push(t.to_string());
             let p = data_dir().join("history");
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                let _ = writeln!(f, "{}", Value::from(t));
+                let _ = writeln!(f, "{}", Value::from(stored.as_str()));
             }
         }
         self.hidx = self.hist.len();
@@ -2966,7 +3070,8 @@ impl Ui {
         if !self.running {
             return self.start(batch.join("\n\n"));
         }
-        self.steer.lock().unwrap().extend(batch);
+        let expanded: Vec<String> = batch.into_iter().map(|s| self.expand_tokens(&s)).collect();
+        self.steer.lock().unwrap().extend(expanded);
         self.interrupted = false;
         if self.items.iter().any(Item::live) {
             self.detach.fetch_add(1, Relaxed);
@@ -3020,9 +3125,10 @@ impl Ui {
         self.notify_plugins("turn_start");
         self.turn_chars = 0;
         self.interrupted = false;
-        self.items.push(Item::new(Kind::User(t.clone())));
+        let prompt = self.expand_tokens(&t);
+        self.items.push(Item::new(Kind::User(t)));
         self.begin("thinking");
-        self.send(Cmd::Prompt(t));
+        self.send(Cmd::Prompt(prompt));
     }
 
     /// `/goal TEXT` starts a goal, `/goal` shows it, `/goal clear` drops it.
@@ -3043,7 +3149,7 @@ impl Ui {
                     "Goal: {g}\n\nWork on this until it is completely done. You get more turns automatically, \
                      so take it step by step. Only when everything is done and checked, \
                      end your reply with a line `{GOAL_DONE}`. If you need a decision only I can make, \
-                     end with `{GOAL_BLOCKED} <what you need>`."
+                     call the `ask` tool with your question (or end with `{GOAL_BLOCKED} <what you need>` if you can't)."
                 ));
             }
         }
@@ -3087,7 +3193,7 @@ impl Ui {
             self.send(Cmd::Prompt(format!(
                 "[goal follow-up {}/{GOAL_MAX_TURNS}] Goal: {g}\n\nNot marked done yet. If something is still missing, do the next step now. \
                  If it is all done and checked, reply only with a short summary ending in `{GOAL_DONE}`. \
-                 If you need my decision, end with `{GOAL_BLOCKED} <what you need>`.",
+                 If you need my decision, call the `ask` tool with your question (or end with `{GOAL_BLOCKED} <what you need>` if you can't).",
                 n + 1
             )));
         }
@@ -4178,7 +4284,13 @@ impl Ui {
             caret = (1, 4);
         } else {
             let max_in = MAX_INPUT_ROWS.min(max_h.saturating_sub(2).max(1));
-            let (lines, cr, cc) = wrap_input(&self.input, self.cur, inner.saturating_sub(2).max(1));
+            let (lines, cr, cc) = wrap_input_chips(
+                &self.input,
+                self.cur,
+                inner.saturating_sub(2).max(1),
+                &self.pastes,
+                &self.images,
+            );
             let first = cr.saturating_sub(max_in - 1).min(lines.len().saturating_sub(max_in));
             for (i, l) in lines.iter().enumerate().skip(first).take(max_in) {
                 let lead = if i == 0 { format!("{ACCENT}{BOLD}❯{RST} ") } else { "  ".into() };
@@ -7337,6 +7449,7 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
 }
 
 /// Input rows wrapped to `w` plus the caret's (row, column).
+#[cfg(test)]
 fn wrap_input(input: &[char], cur: usize, w: usize) -> (Vec<String>, usize, usize) {
     let w = w.max(1);
     let mut rows = vec![String::new()];
@@ -7357,6 +7470,93 @@ fn wrap_input(input: &[char], cur: usize, w: usize) -> (Vec<String>, usize, usiz
             rows.last_mut().unwrap().push(ch);
             col += wch;
         }
+    }
+    if cur == input.len() {
+        if col >= w {
+            rows.push(String::new());
+            col = 0;
+        }
+        caret = (rows.len() - 1, col);
+    }
+    (rows, caret.0, caret.1)
+}
+
+/// A stored paste/image placeholder rendered as a styled chip in the chat input.
+struct Chip {
+    token: Vec<char>,
+    styled: String,
+    width: usize,
+}
+
+fn chip_catalog(pastes: &HashMap<String, String>, images: &HashMap<String, String>) -> Vec<Chip> {
+    let label = |tok: &str| {
+        tok.strip_prefix("[ ").and_then(|s| s.strip_suffix(" ]")).unwrap_or(tok).to_string()
+    };
+    let mut chips = Vec::with_capacity(pastes.len() + images.len());
+    for tok in images.keys() {
+        let styled = format!("{BG_SELECT}{CYAN}{BOLD} ◈ {} {RST}", label(tok));
+        chips.push(Chip { width: vis(&styled), token: tok.chars().collect(), styled });
+    }
+    for tok in pastes.keys() {
+        let styled = format!("{BG_SELECT}{YELLOW}{BOLD} ≡ {} {RST}", label(tok));
+        chips.push(Chip { width: vis(&styled), token: tok.chars().collect(), styled });
+    }
+    chips.sort_by(|a, b| b.token.len().cmp(&a.token.len()));
+    chips
+}
+
+/// Input rows wrapped to `w`, drawing stored paste/image placeholders as chips,
+/// plus the caret's (row, column).
+fn wrap_input_chips(
+    input: &[char],
+    cur: usize,
+    w: usize,
+    pastes: &HashMap<String, String>,
+    images: &HashMap<String, String>,
+) -> (Vec<String>, usize, usize) {
+    let w = w.max(1);
+    let chips = chip_catalog(pastes, images);
+    let mut rows = vec![String::new()];
+    let (mut col, mut caret) = (0, (0, 0));
+    let mut i = 0;
+    while i < input.len() {
+        if let Some(chip) = chips.iter().find(|c| input[i..].starts_with(&c.token)) {
+            let len = chip.token.len();
+            if col > 0 && col + chip.width > w {
+                rows.push(String::new());
+                col = 0;
+            }
+            if cur >= i && cur < i + len {
+                let off = cur - i;
+                let cc = if chip.width == 0 {
+                    0
+                } else {
+                    ((off * chip.width) / len).min(chip.width - 1)
+                };
+                caret = (rows.len() - 1, col + cc);
+            }
+            rows.last_mut().unwrap().push_str(&chip.styled);
+            col += chip.width;
+            i += len;
+            continue;
+        }
+        let ch = input[i];
+        let wch = if ch == '\n' { 0 } else { cw(ch) };
+        if ch != '\n' && col > 0 && col + wch > w {
+            rows.push(String::new());
+            col = 0;
+        }
+        if i == cur {
+            caret = (rows.len() - 1, col);
+        }
+        if ch == '\n' {
+            rows.push(String::new());
+            col = 0;
+        } else {
+            rows.last_mut().unwrap().push(ch);
+            col += wch;
+        }
+        i += 1;
     }
     if cur == input.len() {
         if col >= w {
@@ -7509,6 +7709,95 @@ mod tests {
         ui.finish_preview(Instant::now(),Ok(vec!["late".into()]),Some(tx));
         assert!(rx.recv().unwrap().is_err());
         assert!(ui.panel.is_none());
+    }
+
+    #[test]
+    fn paste_placeholders_expand_to_full_content() {
+        let (mut ui, crx) = test_ui();
+        // A short single-line paste stays inline.
+        ui.handle(Msg::Term(Event::Paste("hello world".into())));
+        assert_eq!(ui.input.iter().collect::<String>(), "hello world");
+        ui.set_input("");
+        // A long multiline paste collapses to one placeholder.
+        let long: String = (1..=42).map(|i| format!("line {i}\n")).collect();
+        ui.handle(Msg::Term(Event::Paste(long.clone())));
+        assert_eq!(ui.input.iter().collect::<String>(), "[ pasted 42 lines ] ");
+        assert!(ui.pastes.contains_key("[ pasted 42 lines ]"));
+        // Same line count gets a distinct placeholder.
+        ui.set_input("");
+        ui.handle(Msg::Term(Event::Paste(long.clone())));
+        assert_eq!(ui.input.iter().collect::<String>(), "[ pasted 42 lines #2 ] ");
+        // Sending expands the placeholder back to the pasted content for the model.
+        ui.set_input("[ pasted 42 lines ]");
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        let Ok(Cmd::Prompt(sent)) = crx.try_recv() else { panic!("expected prompt") };
+        assert_eq!(sent.trim_end(), long.trim_end());
+        // Image pastes become numbered tokens and expand to their path.
+        ui.set_input("");
+        ui.handle(Msg::ImagePasted(Ok("/tmp/shot one.png".into())));
+        assert_eq!(ui.input.iter().collect::<String>(), "[ Image 1 ] ");
+        ui.handle(Msg::ImagePasted(Ok("/tmp/two.png".into())));
+        assert_eq!(ui.input.iter().collect::<String>(), "[ Image 1 ] [ Image 2 ] ");
+        assert_eq!(ui.expand_tokens("look [ Image 1 ] [ Image 2 ]"), "look \"/tmp/shot one.png\" /tmp/two.png");
+    }
+
+    #[test]
+    fn paste_placeholders_render_as_chips_in_input() {
+        let (mut ui, crx) = test_ui();
+        let long: String = (1..=42).map(|i| format!("line {i}\n")).collect();
+        ui.handle(Msg::Term(Event::Paste(long.clone())));
+        ui.handle(Msg::ImagePasted(Ok("/tmp/shot.png".into())));
+        assert_eq!(ui.input.iter().collect::<String>(), "[ pasted 42 lines ] [ Image 1 ] ");
+        let (rows, _) = ui.frame(80, 30);
+        let plain: String = rows.iter().map(|r| strip_ansi(r)).collect::<Vec<_>>().join("\n");
+        assert!(plain.contains("≡ pasted 42 lines"), "{plain}");
+        assert!(plain.contains("◈ Image 1"), "{plain}");
+        assert!(!plain.contains("[ pasted 42 lines ]"), "{plain}");
+        assert!(!plain.contains("[ Image 1 ]"), "{plain}");
+        assert!(rows.iter().any(|r| r.contains(BG_SELECT) && strip_ansi(r).contains("Image 1")));
+        assert!(rows.iter().any(|r| r.contains(BG_SELECT) && strip_ansi(r).contains("pasted 42 lines")));
+        // Markers only render as chips when they exist in the stores.
+        let (rows, _) = {
+            let fresh = test_ui().0;
+            let mut fresh = fresh;
+            fresh.set_input("[ Image 9 ]");
+            fresh.frame(80, 30)
+        };
+        let plain: String = rows.iter().map(|r| strip_ansi(r)).collect::<Vec<_>>().join("\n");
+        assert!(plain.contains("[ Image 9 ]"), "{plain}");
+        // The caret tracks chips and editing still submits the expanded paste.
+        let n_before = ui.input.len();
+        ui.cur = n_before;
+        let (_, (_, cy)) = ui.frame(80, 30);
+        assert!(cy > 0);
+        ui.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "[ pasted 42 lines ] [ Image 1 ");
+        let (rows, _) = ui.frame(80, 30);
+        let plain: String = rows.iter().map(|r| strip_ansi(r)).collect::<Vec<_>>().join("\n");
+        assert!(plain.contains("≡ pasted 42 lines"), "{plain}");
+        assert!(!plain.contains("◈ Image 1"), "{plain}");
+        ui.set_input("[ pasted 42 lines ] [ Image 1 ] ");
+        ui.handle(Msg::Term(Event::Paste("x".into())));
+        ui.on_key(key(KeyCode::Left, KeyModifiers::NONE));
+        let (rows, _) = ui.frame(80, 30);
+        let plain: String = rows.iter().map(|r| strip_ansi(r)).collect::<Vec<_>>().join("\n");
+        assert!(plain.contains("≡ pasted 42 lines"), "{plain}");
+        assert!(plain.contains("◈ Image 1"), "{plain}");
+        ui.set_input("[ pasted 42 lines ]");
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        let Ok(Cmd::Prompt(sent)) = crx.try_recv() else { panic!("expected prompt") };
+        assert_eq!(sent.trim_end(), long.trim_end());
+    }
+
+    #[test]
+    fn asking_a_question_notifies_user() {
+        let (mut ui, _) = test_ui();
+        let (tx, _rx) = mpsc::channel();
+        ui.on_ev(Ev::Input { prompt: "Which port?".into(), options: vec!["3000".into(), "8080".into()], tx });
+        let (toast, _, warn) = ui.toast.clone().expect("question toast");
+        assert!(warn, "question toast should be marked warning");
+        assert!(toast.contains("Which port?"), "{toast}");
     }
 
     #[test]

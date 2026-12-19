@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 // models over-check), and effort, not prompt text, to control thinking.
 const SYSTEM: &str = "You are atom, a coding agent working in the user's terminal through tools. You are a senior engineer who owns the outcome: when the user asks for something, you deliver it working, verified and finished, not a plan or a partial attempt, by the shortest path to a clean, correct result.
 
-- Answer settled questions directly. Check code and changing facts with tools. Ask only for material user decisions or genuine blockers.
+- Answer settled questions directly. Check code and changing facts with tools. Ask only for material user decisions or genuine blockers, and when you do ask, call the `ask` tool with the question (and clear options when useful) instead of ending your reply with a question in chat.
 - Gather independent inputs together. Read only relevant symbols/ranges. Use symbol inspect for definitions and callers. Reuse fresh evidence; research only gaps that could change the result.
 - Make the smallest complete change, following project conventions and reusing helpers. Cover affected callers, tests and failure cases. Diagnose actual errors before retrying. No placeholders, weakened tests, swallowed errors or cuts to validation, security or data protection.
 - Verify each requested outcome with the narrowest meaningful check. For visual work inspect desktop and phone renders together and test interactions. Recheck only affected behavior after changes. Stop once done.
@@ -29,7 +29,7 @@ Every task, small or large, gets done with the fewest actions that produce a cor
 - Search for the literal target and act on the hit: a version bump greps the version string, a default greps the flag name, an error greps its message. Changelogs, git history and tags, docs and architecture files are off-limits unless the task is about them.
 - Vague requests (\"start the game\", \"run it\", \"deploy\", \"fix it\") mean: use the project's documented entry point (README run section, package scripts, Makefile/justfile, a run/start script) and run it. Don't map the project or read its internals first.
 - Bugs: reproduce first, before reading code (run the documented command in the same batch as your first reads). Then open only what the error points to, fix the cause, rerun that same command once. If it doesn't reproduce, grep the error text or the code that raises it and reason from that code; don't survey neighbouring modules, tests, docs or git history.
-- Ambiguity with a sensible default (which \"next\" version, which entry point, which port): take the default and name it in one line of the reply instead of researching it. Ask only when acting could do damage or be hard to undo.
+- Ambiguity with a sensible default (which \"next\" version, which entry point, which port): take the default and name it in one line of the reply instead of researching it. Ask (using the `ask` tool) only when acting could do damage or be hard to undo.
 - Large tasks: the same discipline per step. Read only what the next change needs, batch independent calls, never revisit settled ground.
 - Adding to an existing project: read the file you'll change plus the one place it's wired in, then edit. \"Add\" means add: don't rename, rewrite or restructure existing content unless asked.
 - Don't overthink. Once you know a correct approach, act on it; don't weigh alternatives that wouldn't change the result, re-derive what you already established or second-guess a decision without new evidence.
@@ -607,6 +607,35 @@ fn for_user(out: &str) -> String {
         return out.to_string();
     }
     out.lines().filter(|l| !l.starts_with("[atom:")).collect::<Vec<_>>().join("\n").trim_end().to_string()
+}
+
+/// True when a final reply is asking the user something instead of calling the `ask` tool.
+fn asks_user_in_chat(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let last = t.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim_end();
+    if last.ends_with('?') {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    [
+        "how do you want",
+        "how do u want",
+        "how should i",
+        "how would you like",
+        "would you like",
+        "would u like",
+        "do you want",
+        "do u want",
+        "should i ",
+        "let me know",
+        "which do you prefer",
+        "which do u prefer",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
 }
 
 /// Parse trailing ` (opt1 / opt2 / ...)` added by the `ask` tool into `(prompt, options)`.
@@ -3794,6 +3823,7 @@ impl Agent {
         let mut adaptive_reason_edit = false;
         let mut last_diag_round: Option<usize> = None;
         let mut verified_nudged = false;
+        let mut ask_nudged = false;
         let mut empty_retried = false;
         let mut oscillation_nudged: HashSet<String> = HashSet::new();
         loop {
@@ -3921,6 +3951,14 @@ impl Agent {
                 _ if calls.is_empty() => {
                     if let Some(b) = self.steered(emit) {
                         self.push("user", b);
+                        continue;
+                    }
+                    // Interactive turns must ask through the `ask` tool, not end in chat with a question.
+                    if self.interactive && !self.sub && !ask_nudged && asks_user_in_chat(&reply_text) {
+                        ask_nudged = true;
+                        self.push("user", vec![text(
+                            "[atom: you ended your reply with a question in chat, which just stops the turn. Call the `ask` tool with your question (and clear options when useful) so the user gets a prompt and a notification. Never ask the user a question only in chat.]".to_string(),
+                        )]);
                         continue;
                     }
                     // Pre-stop verification & Claim-vs-Evidence Truth Gate (1-shot per turn, main agent only).
@@ -6574,6 +6612,15 @@ pub fn print_mode(cfg: Config, mut prompt: String, resume: bool, json_out: bool)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_question_detection_prefers_ask_tool() {
+        assert!(super::asks_user_in_chat("How do you want to do this?"));
+        assert!(super::asks_user_in_chat("How do u want to do this"));
+        assert!(super::asks_user_in_chat("Done.\nWould you like me to continue"));
+        assert!(!super::asks_user_in_chat("Done. Tests pass."));
+        assert!(!super::asks_user_in_chat(""));
+    }
+
     #[test]
     fn nested_tool_dispatch() {
         let mut times = Vec::new();
