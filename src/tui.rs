@@ -516,7 +516,7 @@ struct Entry {
 }
 
 /// (name, description, takes an argument)
-const COMMANDS: [(&str, &str, bool); 45] = [
+const COMMANDS: [(&str, &str, bool); 46] = [
     ("tools", "tool calls · status, arguments, output, diffs", false),
     ("enhance", "rewrite a prompt so atom can do it in one go · ctrl+g", true),
     ("context", "inspect request · system, tools or message number", false),
@@ -532,6 +532,7 @@ const COMMANDS: [(&str, &str, bool); 45] = [
     ("theme", "select plugin theme or default", true),
     ("timeline", "Time Machine · F3", false),
     ("status", "inspect session checks, touched files, plan and usage (F2)", false),
+    ("goal", "keep working on TEXT across turns until it's really done · clear", true),
     ("help", "keys and commands", false),
     ("clear", "start a new session", false),
     ("compact", "summarize the conversation to free context", false),
@@ -1091,6 +1092,11 @@ struct AskPrompt {
     sel: usize,
 }
 
+const GOAL_DONE: &str = "GOAL DONE";
+const GOAL_BLOCKED: &str = "GOAL BLOCKED:";
+/// Follow-up turns a `/goal` may use before it stops and asks.
+const GOAL_MAX_TURNS: usize = 25;
+
 struct ReplyPrompt {
     prompt: String,
     options: Vec<String>,
@@ -1139,6 +1145,8 @@ struct Ui {
     reply_queue: VecDeque<ReplyPrompt>,
     set_aside: (Vec<char>, usize),
     queue: VecDeque<String>,
+    /// `/goal`: the objective and how many follow-up turns it has used.
+    goal: Option<(String, usize)>,
     prev: Vec<String>,
     prev_cursor: Option<(u16, u16, bool)>,
     has_convo: bool,
@@ -1257,6 +1265,7 @@ impl Ui {
             reply_queue: VecDeque::new(),
             set_aside: (vec![], 0),
             queue: VecDeque::new(),
+            goal: None,
             prev: vec![],
             prev_cursor: None,
             has_convo: false,
@@ -2038,6 +2047,7 @@ impl Ui {
             }
             Ev::Session { id, history, forked } => {
                 self.session = id;
+                self.goal = None;
                 if forked {
                     self.has_convo = true;
                 } else {
@@ -2125,6 +2135,8 @@ impl Ui {
                 }
                 if !batch.is_empty() {
                     self.start(batch.join("\n\n"));
+                } else if self.goal.is_some() {
+                    self.goal_step(was_interrupted);
                 } else if was_interrupted && !self.queue.is_empty() {
                     let n = self.queue.len();
                     self.note(format!(
@@ -3013,6 +3025,74 @@ impl Ui {
         self.send(Cmd::Prompt(t));
     }
 
+    /// `/goal TEXT` starts a goal, `/goal` shows it, `/goal clear` drops it.
+    fn goal_cmd(&mut self, arg: &str) {
+        match arg {
+            "" => match &self.goal {
+                Some((g, n)) => self.note(format!("goal ({n}/{GOAL_MAX_TURNS} follow-ups): {g}")),
+                None => self.note("no goal set · /goal TEXT keeps the model working until it's really done"),
+            },
+            "clear" | "stop" | "off" => {
+                let had = self.goal.take().is_some();
+                self.note(if had { "goal cleared" } else { "no goal set" });
+            }
+            _ if self.running => self.note("busy; press esc to interrupt first"),
+            g => {
+                self.goal = Some((g.to_string(), 0));
+                self.start(format!(
+                    "Goal: {g}\n\nWork on this until it is completely done. You get more turns automatically, \
+                     so take it step by step. Only when everything is done and checked, \
+                     end your reply with a line `{GOAL_DONE}`. If you need a decision only I can make, \
+                     end with `{GOAL_BLOCKED} <what you need>`."
+                ));
+            }
+        }
+    }
+
+    /// After a turn under `/goal`: stop when the model says it's done or blocked,
+    /// on interrupt, or at the turn cap; otherwise send the next follow-up.
+    fn goal_step(&mut self, interrupted: bool) {
+        let Some((g, n)) = self.goal.clone() else { return };
+        let reply = self
+            .items
+            .iter()
+            .rev()
+            .take_while(|it| !matches!(it.kind, Kind::User(_)))
+            .find_map(|it| match &it.kind {
+                Kind::Text(t) if !t.trim().is_empty() => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let tail = |m: &str| reply.lines().rev().take(3).any(|l| l.trim().trim_matches('`').trim_start_matches("**").starts_with(m));
+        // An API/run error would just repeat on every follow-up: stop instead.
+        let errored = self.items.last().is_some_and(|it| matches!(it.kind, Kind::Error(_)));
+        if interrupted || errored {
+            self.goal = None;
+            let why = if errored { "error" } else { "interrupted" };
+            self.note(format!("goal stopped ({why}) · /goal {g} to restart"));
+        } else if tail(GOAL_DONE) {
+            self.goal = None;
+            self.note(format!("goal complete after {} turn{}", n + 1, if n == 0 { "" } else { "s" }));
+        } else if tail(GOAL_BLOCKED) {
+            self.goal = None;
+            self.note("goal paused: the model needs your input · reply, then /goal TEXT to resume");
+        } else if n >= GOAL_MAX_TURNS {
+            self.goal = None;
+            self.note(format!("goal stopped after {GOAL_MAX_TURNS} follow-ups without finishing · /goal {g} to keep going"));
+        } else {
+            self.goal = Some((g.clone(), n + 1));
+            self.note(format!("↻ goal · follow-up {}/{GOAL_MAX_TURNS}", n + 1));
+            self.turn_chars = 0;
+            self.begin("working on goal");
+            self.send(Cmd::Prompt(format!(
+                "[goal follow-up {}/{GOAL_MAX_TURNS}] Goal: {g}\n\nNot marked done yet. If something is still missing, do the next step now. \
+                 If it is all done and checked, reply only with a short summary ending in `{GOAL_DONE}`. \
+                 If you need my decision, end with `{GOAL_BLOCKED} <what you need>`.",
+                n + 1
+            )));
+        }
+    }
+
     fn begin(&mut self, status: &str) {
         self.running = true;
         self.started = Instant::now();
@@ -3097,6 +3177,7 @@ impl Ui {
                     self.note(l.to_string());
                 }
             }
+            "goal" => self.goal_cmd(arg),
             _ if self.running => self.note("busy; press esc to interrupt first"),
             "context"|"pin"|"unpin"|"drop"|"route"|"remember"|"forget"=>self.send(Cmd::Configure(name.into(),arg.into())),
             "clear" | "new" => self.send(Cmd::Clear),
@@ -3936,11 +4017,17 @@ impl Ui {
                 let msg = trunc(&clean, inner.saturating_sub(pfx_w));
                 rows.push(row(format!("{RED}{BOLD}⚠ DANGER:{RST} {RED}{msg}{RST}"), pfx_w + vis(&msg)));
             }
-            let summary = sanitize_raw(&ask.req.summary);
-            let q = trunc(&summary, inner.saturating_sub(8));
-            rows.push(row(format!("{BOLD}{LAVENDER}allow{RST} {q}?"), 7 + vis(&q)));
-
             let choice_count = if dangerous { 2 } else { 3 };
+            let summary = sanitize_raw(&ask.req.summary);
+            // Wrap the request under "allow" (≤6 rows) leaving room for the choices.
+            let q_cap = max_h.saturating_sub(rows.len() + choice_count + 2).clamp(1, 6);
+            let qs = wrap_capped(&summary, inner.saturating_sub(7), q_cap);
+            for (i, q) in qs.iter().enumerate() {
+                let lead = if i == 0 { format!("{BOLD}{LAVENDER}allow{RST}") } else { "     ".into() };
+                let end = if i + 1 == qs.len() && !q.ends_with('…') { "?" } else { "" };
+                rows.push(row(format!("{lead} {q}{end}"), 6 + vis(q) + end.len()));
+            }
+
             let use_selector = max_h >= rows.len() + choice_count + 1;
 
             if let Some(prev) = &ask.req.preview {
@@ -4024,12 +4111,15 @@ impl Ui {
             caret = (1, 2);
         } else if let Some(rp) = &self.reply {
             let p_clean = sanitize_raw(&rp.prompt);
-            let p = trunc(&p_clean, inner);
-            rows.push(row(format!("{BOLD}{LAVENDER}{p}{RST}"), vis(&p)));
+            // Wrap the whole question; keep room for options (at least 2), input, keys, border.
+            let reserve = 4 + rp.options.len().min(2);
+            for p in wrap_capped(&p_clean, inner, max_h.saturating_sub(reserve).max(1)) {
+                rows.push(row(format!("{BOLD}{LAVENDER}{p}{RST}"), vis(&p)));
+            }
 
             // Optional interactive choice list when `options` is non-empty.
             if !rp.options.is_empty() {
-                let max_opts = 6usize.min(max_h.saturating_sub(5));
+                let max_opts = 6usize.min(max_h.saturating_sub(rows.len() + 3));
                 if max_opts > 0 {
                     let sel = rp.sel.min(rp.options.len() - 1);
                     let first = sel.saturating_sub(max_opts - 1);
@@ -5974,17 +6064,13 @@ fn render_table(rows: &[Vec<&str>], aligns: &[Align], tw: usize) -> Vec<String> 
     // Fit table cleanly within `tw`: `│ ` + cells + ` │ ` separators + ` │` = 3*ncols + 1 overhead.
     let overhead = 3 * ncols + 1;
     let avail = tw.saturating_sub(overhead);
-    if avail >= ncols {
-        while widths.iter().sum::<usize>() > avail {
-            if let Some((idx, _)) = widths.iter().enumerate().max_by_key(|&(_, &w)| w) {
-                if widths[idx] <= 3 {
-                    break;
-                }
-                widths[idx] -= 1;
-            } else {
-                break;
-            }
+    // Shrink the widest column first; cells wrap below instead of losing text.
+    while widths.iter().sum::<usize>() > avail {
+        let Some((idx, &wmax)) = widths.iter().enumerate().max_by_key(|&(_, &w)| w) else { break };
+        if wmax <= 1 {
+            break;
         }
+        widths[idx] -= 1;
     }
 
     let hbar = |l: char, m: char, r: char| -> String {
@@ -5995,17 +6081,26 @@ fn render_table(rows: &[Vec<&str>], aligns: &[Align], tw: usize) -> Vec<String> 
     let mut out = Vec::with_capacity(styled_rows.len() + 3);
     out.push(hbar('┌', '┬', '┐'));
     for (ri, r) in styled_rows.iter().enumerate() {
-        let mut line = format!("{PLUM_MUTED}│{RST}");
-        for (ci, cell) in r.iter().enumerate() {
-            let al = aligns.get(ci).copied().unwrap_or(Align::Left);
-            let aligned = align_cell(cell, widths[ci], al);
-            if ri == 0 {
-                line.push_str(&format!(" {BOLD}{LAVENDER}{aligned}{RST} {PLUM_MUTED}│{RST}"));
-            } else {
-                line.push_str(&format!(" {aligned}{RST} {PLUM_MUTED}│{RST}"));
+        let cells: Vec<Vec<String>> = r
+            .iter()
+            .enumerate()
+            .map(|(ci, cell)| if vis(cell) <= widths[ci] { vec![cell.clone()] } else { wrap(cell, widths[ci]) })
+            .collect();
+        let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+        for k in 0..height {
+            let mut line = format!("{PLUM_MUTED}│{RST}");
+            for (ci, parts) in cells.iter().enumerate() {
+                let al = aligns.get(ci).copied().unwrap_or(Align::Left);
+                let part = parts.get(k).map_or("", |p| p.trim_end_matches(' '));
+                let aligned = align_cell(part, widths[ci], al);
+                if ri == 0 {
+                    line.push_str(&format!(" {BOLD}{LAVENDER}{aligned}{RST} {PLUM_MUTED}│{RST}"));
+                } else {
+                    line.push_str(&format!(" {aligned}{RST} {PLUM_MUTED}│{RST}"));
+                }
             }
+            out.push(if vis(&line) > tw { trunc_styled(&line, tw) } else { line });
         }
-        out.push(if vis(&line) > tw { trunc_styled(&line, tw) } else { line });
         if ri == 0 {
             out.push(hbar('├', '┼', '┤'));
         }
@@ -7140,6 +7235,36 @@ impl SgrState {
     }
 }
 
+/// Plain text wrapped to `w` columns (honouring newlines), at most `cap` rows;
+/// the last kept row ends in "…" when text was dropped.
+fn wrap_capped(s: &str, w: usize, cap: usize) -> Vec<String> {
+    let w = w.max(1);
+    let mut out: Vec<String> = s
+        .replace('\t', "    ")
+        .lines()
+        .flat_map(|l| if l.trim().is_empty() { vec![String::new()] } else { wrap(l, w) })
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    let cap = cap.max(1);
+    if out.len() > cap {
+        out.truncate(cap);
+        let last = out.pop().unwrap_or_default();
+        let mut t = trunc(&last, w.saturating_sub(1).max(1));
+        if t.ends_with('…') {
+            t.pop();
+        }
+        t.push('…');
+        out.push(t);
+    }
+    out
+}
+
 /// Word-wrap a line that may contain ANSI styles/OSC 8 hyperlinks; tracked SGR state carries over
 /// accurately across breaks, `\t` expands to 4 spaces, and wide chars never overflow `w`.
 fn wrap(s: &str, w: usize) -> Vec<String> {
@@ -7933,6 +8058,86 @@ See [atom](https://example.com) now.";
         let (rows, _) = ui.frame(60, 6);
         let plain = strip_ansi(&rows.join("\n"));
         assert!(plain.contains("(y)es"), "short terminal clipped AskPrompt keys: {plain}");
+    }
+
+    #[test]
+    fn long_questions_wrap_and_wide_tables_fit() {
+        let (mut ui, _crx) = test_ui();
+        let (tx, _rx) = mpsc::channel();
+        let q = "Which deployment target should I configure for the launcher build, considering the \
+                 game server runs on a separate host and the assets live on a network share? END";
+        ui.on_ev(Ev::Input { prompt: q.into(), options: vec!["staging".into(), "production".into()], tx });
+        let (rows, _) = ui.frame(50, 30);
+        let plain = strip_ansi(&rows.join("\n"));
+        for word in ["Which", "separate", "END", "staging", "production", "↑/↓ select"] {
+            assert!(plain.contains(word), "missing {word:?} in reply box: {plain}");
+        }
+        assert!(rows.iter().all(|r| vis(r) <= 50), "row overflowed width");
+        // Tiny terminal: the question is capped but options, input and keys survive.
+        let (rows, _) = ui.frame(50, 10);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("↑/↓ select") && plain.contains("production") && plain.contains("END…") == false, "{plain}");
+        assert!(plain.contains("Which") && plain.contains('…'), "{plain}");
+
+        // Long approval summaries wrap instead of being cut on one line.
+        ui.reply = None;
+        let (atx, _arx) = mpsc::channel();
+        let summary = "bash cargo build --profile fast --features tui,cluster && ./target/fast/atom --check FINAL";
+        ui.on_ev(Ev::Ask(AskReq { summary: summary.into(), preview: None, danger: None }, atx));
+        let (rows, _) = ui.frame(50, 30);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("FINAL?") && plain.contains("Yes  (y)"), "{plain}");
+
+        // Tables wider than the terminal wrap cells; no text lost, no overflow.
+        let md = "| name | description |\n|---|---|\n| alpha | a very long description that cannot fit in a narrow terminal TAILWORD |";
+        let out = render_md(md, 30);
+        assert!(out.iter().all(|l| vis(l) <= 30), "table overflow: {out:?}");
+        let plain = strip_ansi(&out.join("\n"));
+        assert!(plain.contains("TAILWORD") && plain.contains("alpha"), "{plain}");
+        assert!(out.len() > 5, "cells should wrap onto several lines: {out:?}");
+    }
+
+    #[test]
+    fn goal_keeps_going_until_done() {
+        let (mut ui, crx) = test_ui();
+        ui.command("goal add a --port flag");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::Prompt(p)) if p.contains("add a --port flag") && p.contains(GOAL_DONE)));
+        // Unfinished turn: a follow-up is sent automatically.
+        ui.items.push(Item::new(Kind::Text("added the flag, tests next".into())));
+        ui.on_ev(Ev::Done);
+        assert!(matches!(crx.try_recv(), Ok(Cmd::Prompt(p)) if p.contains("follow-up 1/")));
+        assert_eq!(ui.goal.as_ref().map(|g| g.1), Some(1));
+        // Busy: other commands are refused but /goal shows progress.
+        ui.command("goal");
+        assert!(ui.goal.is_some());
+        // Done marker ends it with no further prompt.
+        ui.items.push(Item::new(Kind::Text("All done.\n\n**GOAL DONE**".into())));
+        ui.on_ev(Ev::Done);
+        assert!(ui.goal.is_none() && crx.try_recv().is_err());
+
+        // Blocked, errors and interrupts stop it too.
+        for end in ["blocked", "error", "esc"] {
+            ui.command("goal ship it");
+            let _ = crx.try_recv();
+            match end {
+                "blocked" => ui.items.push(Item::new(Kind::Text("GOAL BLOCKED: which port?".into()))),
+                "error" => ui.items.push(Item::new(Kind::Error("api 500".into()))),
+                _ => ui.interrupt(),
+            }
+            ui.on_ev(Ev::Done);
+            assert!(ui.goal.is_none(), "{end} kept the goal");
+            assert!(!matches!(crx.try_recv(), Ok(Cmd::Prompt(_))), "{end} sent a follow-up");
+        }
+
+        // The turn cap stops a goal that never finishes.
+        ui.command("goal loop");
+        for _ in 0..=GOAL_MAX_TURNS {
+            let _ = crx.try_recv();
+            ui.items.push(Item::new(Kind::Text("still going".into())));
+            ui.on_ev(Ev::Done);
+        }
+        assert!(ui.goal.is_none());
+        ui.command("goal clear");
     }
 
     #[test]

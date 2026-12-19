@@ -152,7 +152,7 @@ pub struct Spawn {
     pub models: Vec<String>,
 }
 
-pub const MATE: &str = "You are teammate {name} in a team led by the main agent. Use the agent tool to message others (to: main, a teammate's name, or all), check status, propose ideas and vote on proposals. Your final message each turn is your report to main; end your turn and new messages resume you automatically.";
+pub const MATE: &str = "You are teammate {name} in a team led by the main agent. Use the agent tool to message others (to: main, a teammate's name, or all), check status, propose ideas and vote on proposals. Your final message each turn is your report to main; end your turn and new messages resume you automatically. Do your part by the shortest path with the fewest tool calls; don't widen it or re-check settled facts.";
 
 pub fn def() -> Value {
     json!({

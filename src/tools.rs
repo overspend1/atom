@@ -905,9 +905,18 @@ pub fn summary(name: &str, i: &Value) -> String {
                 }
             } else {
                 let p = i["path"].as_str().unwrap_or("");
+                // Line ranges make repeated windowed reads of one file distinguishable.
+                let off = i["offset"].as_u64().filter(|&n| n > 0);
+                let lim = i["limit"].as_u64().filter(|&n| n > 0);
+                let range = match (off, lim) {
+                    (Some(o), Some(l)) => format!(":{o}-{}", o + l - 1),
+                    (Some(o), None) => format!(":{o}+"),
+                    (None, Some(l)) => format!(":1-{l}"),
+                    (None, None) => String::new(),
+                };
                 match i["symbol"].as_str().filter(|s| !s.is_empty()) {
                     Some(sym) => format!("{p}::{sym}"),
-                    None => p.to_string(),
+                    None => format!("{p}{range}"),
                 }
             }
         }
@@ -6372,6 +6381,15 @@ mod tests {
         let (_, out) = go("bash", json!({"command": "printf 'Name: '; read a || echo eof"}), &c);
         assert!(out.contains("eof") && !out.contains("input prompt"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(2), "{out}");
+    }
+
+    #[test]
+    fn read_summary_shows_line_ranges() {
+        assert_eq!(summary("read", &json!({"path": "a.rs"})), "a.rs");
+        assert_eq!(summary("read", &json!({"path": "a.rs", "offset": 40, "limit": 20})), "a.rs:40-59");
+        assert_eq!(summary("read", &json!({"path": "a.rs", "offset": 40})), "a.rs:40+");
+        assert_eq!(summary("read", &json!({"path": "a.rs", "limit": 30})), "a.rs:1-30");
+        assert_eq!(summary("read", &json!({"path": "a.rs", "symbol": "f", "offset": 3})), "a.rs::f");
     }
 
     #[test]

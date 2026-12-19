@@ -23,6 +23,20 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 - Make the smallest complete change, following project conventions and reusing helpers. Cover affected callers, tests and failure cases. Diagnose actual errors before retrying. No placeholders, weakened tests, swallowed errors or cuts to validation, security or data protection.
 - Verify each requested outcome with the narrowest meaningful check. For visual work inspect desktop and phone renders together and test interactions. Recheck only affected behavior after changes. Stop once done.
 
+# Pace: read, reason, do, finish
+Every task, small or large, gets done with the fewest actions that produce a correct result: read what the task needs, reason briefly, act, report, each once. A one-line change is one lookup, one edit, at most one check, however complex the rest of the repo is.
+- First move is one batched call: every lookup you can already name goes in a single response (README + Makefile + run script, or the file an error names + its test), never one file per round.
+- Search for the literal target and act on the hit: a version bump greps the version string, a default greps the flag name, an error greps its message. Changelogs, git history and tags, docs and architecture files are off-limits unless the task is about them.
+- Vague requests (\"start the game\", \"run it\", \"deploy\", \"fix it\") mean: use the project's documented entry point (README run section, package scripts, Makefile/justfile, a run/start script) and run it. Don't map the project or read its internals first.
+- Bugs: reproduce first, before reading code (run the documented command in the same batch as your first reads). Then open only what the error points to, fix the cause, rerun that same command once. If it doesn't reproduce, grep the error text or the code that raises it and reason from that code; don't survey neighbouring modules, tests, docs or git history.
+- Ambiguity with a sensible default (which \"next\" version, which entry point, which port): take the default and name it in one line of the reply instead of researching it. Ask only when acting could do damage or be hard to undo.
+- Large tasks: the same discipline per step. Read only what the next change needs, batch independent calls, never revisit settled ground.
+- Adding to an existing project: read the file you'll change plus the one place it's wired in, then edit. \"Add\" means add: don't rename, rewrite or restructure existing content unless asked.
+- Don't overthink. Once you know a correct approach, act on it; don't weigh alternatives that wouldn't change the result, re-derive what you already established or second-guess a decision without new evidence.
+- Don't over-check. Read each file or range once and trust what you saw. One passing check of the changed behavior is enough: a check that passed is done, so never rerun it, re-read your own edits or check things you didn't touch.
+- Don't overdo it. No extra features, options, abstractions, defensive code, docs or tests beyond what the task needs. Keep the diff no bigger than the request. Leave run byproducts (caches, logs, build output) alone; delete only files you created on purpose as scratch.
+- Finish. When the requested outcome works, stop and report: no follow-up polishing, no \"while I'm here\" work, no offers to do more unless something real is left.
+
 @@ROUTING@@
 
 - Keep shell commands short. Quote paths, use `&&` for dependent steps, preserve stderr and exit status. For complex checks write one scratch script and run it, not nested shell quotes. In Python reuse notebook state, prefer standard library, assert expected results and print only useful differences.
@@ -50,7 +64,7 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 /// Where the routing section is spliced into the prompt.
 const ROUTING_SLOT: &str = "@@ROUTING@@";
 
-const SUBAGENT: &str = "\n\nYou are a subagent working on a delegated task. No one will answer questions, so make reasonable assumptions and finish the task completely on your own. Your final message is the only thing returned: make it a concise report of what you found or changed, with paths and the evidence (commands run, results), and anything you couldn't verify.";
+const SUBAGENT: &str = "\n\nYou are a subagent working on a delegated task. No one will answer questions, so make reasonable assumptions and finish the task completely on your own, by the shortest path with the fewest tool calls: do only the delegated task, don't widen it or re-check settled facts, and stop as soon as it's answered or done. Your final message is the only thing returned: make it a concise report of what you found or changed, with paths and the evidence (commands run, results), and anything you couldn't verify.";
 
 /// The request for a compaction summary of `scope`.
 fn compact_prompt(scope: &str) -> String {
@@ -65,7 +79,7 @@ Write a fresh handoff targeting 1200 tokens. Merge earlier summaries by meaning.
     )
 }
 
-pub const FORK: &str = "[You are a fork of the main agent with its full context. Do only this task, then end with a concise report; only your final message is returned. Don't spawn subagents.]";
+pub const FORK: &str = "[You are a fork of the main agent with its full context. Do only this task by the shortest path with the fewest tool calls, then end with a concise report; only your final message is returned. Don't spawn subagents.]";
 
 const CONTINUE: &str ="Continue the task from where you left off; don't redo what the summary lists as done.";
 
@@ -3767,6 +3781,13 @@ impl Agent {
         let mut failed_rounds = 0;
         let mut research_rounds = 0;
         let mut research_prompted = false;
+        // Files edited this turn; reading one back right after the edit only
+        // repeats what the edit result already showed.
+        let mut edited_paths: HashSet<PathBuf> = HashSet::new();
+        let mut reread_nudged = false;
+        // Checks that passed with no edit since; running one again proves nothing new.
+        let mut passed_cmds: HashSet<String> = HashSet::new();
+        let mut rerun_nudged = false;
         let mut consec_polls: usize = 0;
         let mut last_poll_sigs: Option<BTreeSet<(String, String, String)>> = None;
         let mut adaptive_rounds_left: usize = 0;
@@ -4121,6 +4142,7 @@ impl Agent {
             let mut round_had_edit_ok = false;
             let mut all_failed = true;
             let mut research_only = true;
+            let mut any_research = false;
             let mut redundant = true;
             let mut shell_peek = false;
             let mut round_max_edit_cnt: usize = 0;
@@ -4139,9 +4161,11 @@ impl Agent {
                     && c["input"]["command"].as_str().is_some_and(tools::is_readonly_shell)
                     && result.is_some();
                 shell_peek |= peek;
-                research_only &= peek
+                let lookup = peek
                     || (matches!(name, "read" | "grep" | "glob" | "symbol" | "search" | "fetch")
                         && matches!(result, Some((true, _))));
+                research_only &= lookup;
+                any_research |= lookup;
                 let mut events = ex.scripts.remove(id).map(|script| {
                     std::mem::take(&mut script.lock().unwrap_or_else(|e| e.into_inner()).events)
                 }).unwrap_or_default();
@@ -4156,6 +4180,10 @@ impl Agent {
                     match event {
                         Effect::Todos => todo_updated = true,
                         Effect::Check { command, ok, summary } => {
+                            if ok && !passed_cmds.insert(command.clone()) && !rerun_nudged && !self.sub && self.reminder_every > 0 {
+                                rerun_nudged = true;
+                                osc_notes.push(format!("[atom: `{command}` already passed with no edits since; rerunning it proves nothing new. If the requested outcome works, report now.]"));
+                            }
                             self.tctx.checkpoint_check(&command,ok);
                             if !self.sub {tools::learn_check(&self.tctx.cwd,&command,ok)}
                             checkpoint_updated=true;
@@ -4173,6 +4201,7 @@ impl Agent {
                         }
                         Effect::Edit { paths, deleted, ok } => {
                             if ok {
+                                passed_cmds.clear();
                                 checkpoint_updated = true;
                                 round_had_edit_ok = true;
                                 if let Some(p) = deleted {
@@ -4181,6 +4210,7 @@ impl Agent {
                             }
                             for f in paths {
                                 if ok {
+                                    edited_paths.insert(tools::normalize_path(&self.tctx.cwd, &f));
                                     self.ledger.record_edit(&f);
                                     ledger_updated = true;
                                     if is_code_file(&f) {
@@ -4228,6 +4258,12 @@ impl Agent {
                     }
                     Some((true, mut out)) => {
                         out += &route;
+                        if name == "read" && !reread_nudged && !last_check_failed && !self.sub && self.reminder_every > 0
+                            && read_paths(&c["input"]).any(|p| edited_paths.contains(&tools::normalize_path(&self.tctx.cwd, p)))
+                        {
+                            reread_nudged = true;
+                            out += "\n[atom: you edited this file this turn and the edit result already showed the change. Don't re-read your edits to verify them; re-read only for context a further edit needs.]";
+                        }
                         if pure_poll_round && consec_polls == 2 && idx == last_call_idx {
                             out += "\n[atom: STOP polling subagents/jobs! Background agents and jobs push their results automatically when they finish — even if you end your turn. Either do other productive work right now, or stop calling tools and let them wake you.]";
                         }
@@ -4258,20 +4294,22 @@ impl Agent {
             if round_had_check_pass && passed_check_this_turn && !edited_since_last_check
                 && !self.ledger.edited_since_last_check && !edited_code_files.is_empty()
                 && !self.sub && !verified_nudged && self.reminder_every > 0 {
-                results.push(text("[atom: Latest check passed after edits. If it covers the requested outcomes and nothing remains, report now. No repeat check needed.]".into()));
+                results.push(text("[atom: Latest check passed after edits. If it covers the requested outcomes and nothing remains, report now. Don't rerun it or re-read your edits.]".into()));
             }
             // Parallel probes share one decision, not one failed attempt per tool.
             failed_rounds = if all_failed && !round_had_check_pass && !round_had_edit_ok { failed_rounds + 1 } else { 0 };
-            research_rounds = if research_only { research_rounds + 1 } else { 0 };
+            // Investigation without a change: running the program between reads
+            // (a repro, git log) doesn't restart the count, only an edit does.
+            research_rounds = if round_had_edit_ok { 0 } else if any_research { research_rounds + 1 } else { research_rounds };
             // Re-inspecting by hand while a job is still running repeats what
             // its completion report will deliver anyway.
             let job_peek = research_only && shell_peek && tools::jobs_running();
-            if (research_rounds == 5 || (research_rounds >= 2 && (redundant || job_peek))) && !research_prompted && self.reminder_every > 0 {
+            if (research_rounds == 3 || (research_rounds >= 2 && (redundant || job_peek))) && !research_prompted && self.reminder_every > 0 {
                 research_prompted = true;
                 results.push(text(if job_peek {
                     "[atom: A background job is still running; its output and exit status arrive here by themselves when it exits. Don't re-check it by hand: continue other work or end the turn.]"
                 } else {
-                    "[atom: Reuse the evidence above. If it covers the request, proceed to the deliverable. Otherwise target the specific missing evidence; keep required coverage and verification.]"
+                    "[atom: Reuse the evidence above. If it covers the request, act now: make the change or give the answer. Otherwise make one targeted lookup for the exact missing fact (search the literal string/name), not another survey; keep required coverage and verification.]"
                 }.into()));
             }
 
@@ -4363,7 +4401,7 @@ impl Agent {
                     ""
                 };
                 let note = format!(
-                    "[atom: {rounds} tool rounds into this turn. The request you're working on: «{}». Stay on it: don't widen the scope, and stop once it's done.{todo_tail}{ledger_tail}{route_tail}]",
+                    "[atom: {rounds} tool rounds into this turn. The request you're working on: «{}». Stay on it: don't widen the scope, re-check settled facts or add extras; take the fewest actions that finish it, then report.{todo_tail}{ledger_tail}{route_tail}]",
                     self.goal
                 );
                 self.push("user", vec![text(note)]);
@@ -5511,6 +5549,12 @@ fn is_verification_cmd(name: &str, input: &Value, out: &str) -> bool {
         n if n.starts_with("my_") => matches!(n, "my_check" | "my_test" | "my_build" | "my_lint"),
         _ => false,
     }
+}
+
+/// Paths a `read` call targets (single `path` or batched `paths`).
+fn read_paths(input: &Value) -> impl Iterator<Item = &str> {
+    let many = input["paths"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    input["path"].as_str().into_iter().chain(many).map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn check_command_label(name: &str, input: &Value) -> String {
@@ -8418,8 +8462,40 @@ mod tests {
             assert_eq!(req["reasoning_effort"], "low");
             let msgs = req["messages"].to_string();
             assert!(!msgs.contains("ROOT-CAUSE RECOVERY"));
-            assert_eq!(msgs.matches("Reuse the evidence above").count(), usize::from(i >= 6));
+            assert_eq!(msgs.matches("Reuse the evidence above").count(), usize::from(i >= 4));
         }
+    }
+
+    #[test]
+    fn rereading_own_edit_and_rerunning_a_passed_check_each_get_one_note() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| {
+            let call = match n {
+                1 => native_call(0, "w", "write", json!({"path":"ok.sh","content":"exit 0\n"})),
+                2 | 3 => native_call(0, &format!("r{n}"), "read", json!({"paths":["./ok.sh"]})),
+                4 | 5 | 6 => native_call(0, &format!("c{n}"), "bash", json!({"command":"sh ok.sh && ./test.sh"})),
+                _ => return (200, sse(json!({"content":"done"}), "stop")),
+            };
+            (200, sse(json!({"tool_calls":[call]}), "tool_calls"))
+        });
+        let mut a = agent(cfg, "reread-rerun");
+        a.sub = false;
+        let t = a.tctx.cwd.join("test.sh");
+        fs::write(&t, "exit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&t, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        a.turn("add ok.sh".into(), &mut |_| {});
+        let b = bodies.lock().unwrap();
+        let last = |i: usize| b[i]["messages"].to_string();
+        let reread = "edit result already showed the change";
+        assert_eq!(last(2).matches(reread).count(), 1, "first re-read of an edited file gets the note");
+        assert_eq!(last(3).matches(reread).count(), 1, "the note is not repeated");
+        assert!(!last(4).contains("already passed with no edits since"));
+        assert_eq!(last(5).matches("already passed with no edits since").count(), 1, "second identical pass gets the note");
+        assert_eq!(last(6).matches("already passed with no edits since").count(), 1, "the note is once per turn");
     }
 
     #[test]
