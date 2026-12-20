@@ -7575,8 +7575,12 @@ print(sorted(v.strip() for v in r.values()))
     #[test]
     fn batch_read_screenshots() {
         let c = ctx();
+        // Minimal structurally valid 1x1 PNG (`media::check` refuses bare signatures).
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(b"IEND\xae\x42\x60\x82");
         for name in ["desktop.png", "phone.png"] {
-            std::fs::write(c.cwd.join(name), b"\x89PNG\r\n\x1a\n").unwrap();
+            std::fs::write(c.cwd.join(name), &png).unwrap();
         }
         let (ok, out) = go("read", json!({"paths": ["desktop.png", "phone.png", "missing.txt"]}), &c);
         assert!(ok, "{out}");

@@ -1153,10 +1153,19 @@ impl Api {
         let m_low = self.cfg.model.to_ascii_lowercase();
         let openrouter_cache = h.eq_ignore_ascii_case("openrouter.ai") && (m_low.contains("claude") || m_low.contains("gemini"));
         let keep_tool_reasoning = m_low.contains("kimi") || h.to_ascii_lowercase().contains("moonshot");
+        let mut messages = to_openai_with_cache(system, msgs, openrouter_cache, self.cfg.cache_ttl(), keep_tool_reasoning);
+        // Cerebras rejects `reasoning_content` on assistant messages with HTTP 400.
+        if h.to_ascii_lowercase().ends_with("cerebras.ai") {
+            for m in &mut messages {
+                if let Some(o) = m.as_object_mut() {
+                    o.remove("reasoning_content");
+                }
+            }
+        }
         let mut b = json!({
             "model": self.cfg.model,
             "stream": true,
-            "messages": to_openai_with_cache(system, msgs, openrouter_cache, self.cfg.cache_ttl(), keep_tool_reasoning),
+            "messages": messages,
         });
         if !self.no_stream_options {
             b["stream_options"] = json!({"include_usage": true});
