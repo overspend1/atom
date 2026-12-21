@@ -8,7 +8,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.3.5
+        default: v0.3.6
 
 permissions:
   actions: read

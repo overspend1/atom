@@ -1511,7 +1511,7 @@ fn sleep_cancelable(ms: u64, cancel: &AtomicBool) -> bool {
     cancel.load(Relaxed)
 }
 
-fn transient_stream_err(e: &str) -> bool {
+pub(crate) fn transient_stream_err(e: &str) -> bool {
     if e == INTERRUPTED {
         return false;
     }
@@ -2519,6 +2519,14 @@ fn parse_google(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
                         "tool_use"
                     } else {
                         "end_turn"
+                    }
+                }
+                // A garbled call is a glitch to retry, not the model declining.
+                "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "MALFORMED_RESPONSE" => {
+                    if calls > 0 {
+                        "tool_use"
+                    } else {
+                        "malformed_tool_call"
                     }
                 }
                 _ => "refusal",

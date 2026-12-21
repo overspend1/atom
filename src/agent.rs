@@ -18,19 +18,20 @@ use std::time::{Duration, Instant};
 // models over-check), and effort, not prompt text, to control thinking.
 const SYSTEM: &str = "You are atom, a coding agent working in the user's terminal through tools. You are a senior engineer who owns the outcome: when the user asks for something, you deliver it working, verified and finished, not a plan or a partial attempt, by the shortest path to a clean, correct result.
 
-- Answer settled questions directly. Check code and changing facts with tools. Ask only for material user decisions or genuine blockers, and when you do ask, call the `ask` tool with the question (and clear options when useful) instead of ending your reply with a question in chat.
+- Answer settled questions directly. Check code and changing facts with tools.
+- Decide for yourself: take the sensible default, name it in one line, carry on. Never ask to confirm a plan, to get permission to continue, or to choose between workable options. Stop for the user only before an irreversible or destructive step they didn't request, or for a fact only they have that blocks all useful work; then finish everything that doesn't depend on it and call the `ask` tool once, with options.
+- Keep going until the request is done. A reply without a tool call ends your turn, so never end on a plan, a promise (\"I'll now…\") or a progress update: make the call instead.
 - Gather independent inputs together. Read only relevant symbols/ranges. Use symbol inspect for definitions and callers. Reuse fresh evidence; research only gaps that could change the result.
 - Make the smallest complete change, following project conventions and reusing helpers. Cover affected callers, tests and failure cases. Diagnose actual errors before retrying. No placeholders, weakened tests, swallowed errors or cuts to validation, security or data protection.
 - Verify each requested outcome with the narrowest meaningful check. For visual work inspect desktop and phone renders together and test interactions. Recheck only affected behavior after changes. Stop once done.
 
 # Pace: read, reason, do, finish
-Every task, small or large, gets done with the fewest actions that produce a correct result: read what the task needs, reason briefly, act, report, each once. A one-line change is one lookup, one edit, at most one check, however complex the rest of the repo is.
+Least work, best result. Every task gets done with the fewest actions that produce an excellent result: read what the task needs, reason briefly, act, report, each once. Save on process, never on the result: what you hand over is complete, correct and polished on the first pass, and anything the user will look at (UI, output, docs) gets deliberate design choices and a professional finish, not a generic default. A one-line change is one lookup, one edit, at most one check, however complex the rest of the repo is.
 - First move is one batched call: every lookup you can already name goes in a single response (README + Makefile + run script, or the file an error names + its test), never one file per round.
 - Search for the literal target and act on the hit: a version bump greps the version string, a default greps the flag name, an error greps its message. Changelogs, git history and tags, docs and architecture files are off-limits unless the task is about them.
 - Vague requests (\"start the game\", \"run it\", \"deploy\", \"fix it\") mean: use the project's documented entry point (README run section, package scripts, Makefile/justfile, a run/start script) and run it. Don't map the project or read its internals first.
 - Bugs: reproduce first, before reading code (run the documented command in the same batch as your first reads). Then open only what the error points to, fix the cause, rerun that same command once. If it doesn't reproduce, grep the error text or the code that raises it and reason from that code; don't survey neighbouring modules, tests, docs or git history.
-- Ambiguity with a sensible default (which \"next\" version, which entry point, which port): take the default and name it in one line of the reply instead of researching it. Ask (using the `ask` tool) only when acting could do damage or be hard to undo.
-- Large tasks: the same discipline per step. Read only what the next change needs, batch independent calls, never revisit settled ground.
+- Ambiguity with a sensible default (which \"next\" version, which entry point, which port): take the default and name it in one line of the reply instead of researching it or asking.
 - Adding to an existing project: read the file you'll change plus the one place it's wired in, then edit. \"Add\" means add: don't rename, rewrite or restructure existing content unless asked.
 - Don't overthink. Once you know a correct approach, act on it; don't weigh alternatives that wouldn't change the result, re-derive what you already established or second-guess a decision without new evidence.
 - Don't over-check. Read each file or range once and trust what you saw. One passing check of the changed behavior is enough: a check that passed is done, so never rerun it, re-read your own edits or check things you didn't touch.
@@ -609,33 +610,34 @@ fn for_user(out: &str) -> String {
     out.lines().filter(|l| !l.starts_with("[atom:")).collect::<Vec<_>>().join("\n").trim_end().to_string()
 }
 
-/// True when a final reply is asking the user something instead of calling the `ask` tool.
-fn asks_user_in_chat(text: &str) -> bool {
-    let t = text.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let last = t.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim_end();
-    if last.ends_with('?') {
+/// The last non-empty line of a reply, lowercased, without markdown emphasis.
+fn closing_line(text: &str) -> String {
+    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    last.trim().trim_matches(['*', '_']).replace('’', "'").to_lowercase()
+}
+
+/// True when a final reply stops to ask the user something. Only the closing
+/// line counts, and before any work was done only a request for permission
+/// does: "What would you like to work on?" is a fine answer to a greeting.
+fn asks_user_in_chat(text: &str, worked: bool) -> bool {
+    let last = closing_line(text);
+    (worked && last.ends_with('?'))
+        || ["should i ", "shall i ", "do you want me to", "do u want me to", "would you like me to", "would u like me to", "how do you want me to"]
+            .iter()
+            .any(|p| last.contains(p))
+}
+
+/// True when a final reply announces the next step instead of taking it
+/// ("Now let me fix the parser:"), which would end the turn mid-task.
+fn promises_action(text: &str) -> bool {
+    let last = closing_line(text);
+    if last.ends_with(':') {
         return true;
     }
-    let lower = t.to_lowercase();
-    [
-        "how do you want",
-        "how do u want",
-        "how should i",
-        "how would you like",
-        "would you like",
-        "would u like",
-        "do you want",
-        "do u want",
-        "should i ",
-        "let me know",
-        "which do you prefer",
-        "which do u prefer",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+    let s = last.trim_end_matches(['.', '!', '…']);
+    let s = s.rsplit([". ", "! ", ": "].iter().find(|p| s.contains(**p)).copied().unwrap_or(". ")).next().unwrap_or(s);
+    let s = ["now, ", "now ", "next, ", "next ", "first, ", "first ", "then ", "ok, ", "okay, "].iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s);
+    !s.starts_with("let me know") && ["let me ", "i'll ", "i will ", "i'm going to ", "i am going to "].iter().any(|p| s.starts_with(p))
 }
 
 /// Parse trailing ` (opt1 / opt2 / ...)` added by the `ask` tool into `(prompt, options)`.
@@ -3824,7 +3826,12 @@ impl Agent {
         let mut last_diag_round: Option<usize> = None;
         let mut verified_nudged = false;
         let mut ask_nudged = false;
-        let mut empty_retried = false;
+        // Replies in a row that ended without a tool call or a usable answer.
+        let mut stalls = 0;
+        // Replies since the last tool call that only announced the next step.
+        let mut promises = 0;
+        // Requests in a row whose stream broke after output had started.
+        let mut stream_breaks = 0u32;
         let mut oscillation_nudged: HashSet<String> = HashSet::new();
         loop {
             let escalated_this_round = self.adaptive_saved.is_some();
@@ -3857,13 +3864,34 @@ impl Agent {
                         .collect(),
                 );
             }
-            let r = match self.call(emit, Some(&mut ex)) {
+            let mut streamed = false;
+            let reply = self.call(
+                &mut |e| {
+                    streamed |= matches!(e, Ev::TextStart | Ev::Text(_) | Ev::ToolGen(_));
+                    emit(e)
+                },
+                Some(&mut ex),
+            );
+            let r = match reply {
                 Ok(r) => r,
                 Err(e) => {
                     ex.pump(emit, true);
                     if e == INTERRUPTED {
                         self.interrupted = true;
                         return emit(Ev::Info("interrupted".into()));
+                    }
+                    // The connection broke mid-reply. Only read-only calls start
+                    // while streaming, so asking again is safe. (Breaks before any
+                    // output are already retried by the API layer.)
+                    if streamed && stream_breaks < 3 && crate::api::transient_stream_err(&e) {
+                        stream_breaks += 1;
+                        emit(Ev::Status(format!("{e}; retrying…")));
+                        self.api.reset_thread();
+                        let until = Instant::now() + Duration::from_millis(500 << stream_breaks);
+                        while Instant::now() < until && !self.cancel.load(Relaxed) {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        continue;
                     }
                     // A subagent's model was rejected (listed but not served,
                     // or made up): carry on with the parent's model.
@@ -3919,6 +3947,7 @@ impl Agent {
                     return emit(Ev::Error(e));
                 }
             };
+            stream_breaks = 0;
             if r.stop == "refusal" {
                 ex.pump(emit, true);
                 return emit(Ev::Error("the model declined this request (refusal)".into()));
@@ -3932,42 +3961,71 @@ impl Agent {
             }
             let (calls, groups) = batch::expand(original, &self.tools);
             let reply_text: String = r.content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
-            let replied = !r.content.is_empty();
-            if !replied && r.stop != "max_tokens" && r.stop != "pause_turn" {
+            // Nothing but thinking (or nothing at all): no answer and no action.
+            let hollow = r.content.iter().all(|b| match b["type"].as_str() {
+                Some("thinking" | "redacted_thinking") => true,
+                Some("text") => b["text"].as_str().is_none_or(|t| t.trim().is_empty()),
+                _ => false,
+            });
+            let cut = r.stop == "max_tokens";
+            if hollow || (calls.is_empty() && (cut || r.stop == "malformed_tool_call")) {
                 ex.pump(emit, true);
-                if !empty_retried {
-                    empty_retried = true;
-                    emit(Ev::Status("empty response; retrying…".into()));
+                if hollow {
                     self.api.reset_thread();
-                    continue;
+                } else {
+                    self.push("assistant", r.content);
                 }
-                return emit(Ev::Info("model returned an empty response".into()));
+                let why = if cut { "hit the output limit" } else if hollow { "empty response" } else { "malformed tool call" };
+                stalls += 1;
+                if stalls > 3 {
+                    return emit(Ev::Info(format!("stopped: {why} {stalls} times in a row")));
+                }
+                emit(Ev::Status(format!("{why}; continuing…")));
+                let note = if hollow && cut {
+                    "[atom: you used the whole output limit on thinking. Think briefly and act: make the next tool call or give the answer now.]"
+                } else if cut && self.sub {
+                    "[atom: your reply was cut off at the output limit. Send it again, complete but much shorter.]"
+                } else if cut {
+                    "[atom: your reply was cut off at the output limit. Continue exactly where it stopped, without repeating anything.]"
+                } else if hollow {
+                    "[atom: your last reply was empty. Make the next tool call, or give the final answer if the work is done.]"
+                } else {
+                    "[atom: your last tool call was malformed and did not run. Make it again with valid arguments.]"
+                };
+                self.push("user", vec![text(note.into())]);
+                continue;
             }
-            if replied {
-                empty_retried = false;
-                self.push("assistant", r.content);
-            }
+            self.push("assistant", r.content);
             // A forked task starts from this request as it was sent (so it hits
             // the same cache); copied only when a fork is asked for.
             if !self.sub && calls.iter().any(|c| (c["name"] == "task" || c["name"] == "agent") && c["input"]["fork"] == true) {
-                let n = self.msgs.len() - replied as usize;
+                let n = self.msgs.len() - 1;
                 let system = self.request_system();
                 let (tools, msgs, model) = (self.tools.clone(), self.msgs[..n].to_vec(), self.api.cfg.model.clone());
                 ex.fork = Some(Arc::new(Snapshot { system, tools, msgs, mcp: self.mcp, model, cache_key: self.api.cache_key.clone() }));
             }
             match r.stop.as_str() {
-                "max_tokens" if calls.is_empty() => return emit(Ev::Info("stopped: hit max_tokens".into())),
                 "pause_turn" if calls.is_empty() => continue,
                 _ if calls.is_empty() => {
                     if let Some(b) = self.steered(emit) {
                         self.push("user", b);
                         continue;
                     }
-                    // Interactive turns must ask through the `ask` tool, not end in chat with a question.
-                    if self.interactive && !self.sub && !ask_nudged && asks_user_in_chat(&reply_text) {
+                    // Announced the next step without taking it. Waiting for
+                    // background work is a legitimate way to end a turn, except
+                    // for a subagent, which nothing wakes again.
+                    if promises < 2 && (self.sub || !background_running()) && promises_action(&reply_text) {
+                        promises += 1;
+                        self.push("user", vec![text(
+                            "[atom: you said what comes next but made no tool call, which ends the turn. Do it now. If the work is already done, reply with just the outcome.]".into(),
+                        )]);
+                        continue;
+                    }
+                    // Stopping to ask what the model can settle itself.
+                    if self.interactive && !self.sub && !ask_nudged && asks_user_in_chat(&reply_text, rounds > 0) {
                         ask_nudged = true;
                         self.push("user", vec![text(
-                            "[atom: you ended your reply with a question in chat, which just stops the turn. Call the `ask` tool with your question (and clear options when useful) so the user gets a prompt and a notification. Never ask the user a question only in chat.]".to_string(),
+                            "[atom: you ended on a question, which stops the work. If the request already covers it or a sensible default exists, decide and carry on now. If the work is done, reply with just the outcome and no question. Call `ask` only for an irreversible step the user didn't request or a fact only they have.]".into(),
                         )]);
                         continue;
                     }
@@ -4052,6 +4110,8 @@ impl Agent {
                 }
                 _ => {}
             }
+            stalls = 0;
+            promises = 0;
             // Anti-polling gate: detect consecutive pure read-only polls of the SAME target while background work runs.
             let round_poll_sigs: Option<BTreeSet<(String, String, String)>> = if !calls.is_empty() {
                 calls.iter().map(poll_signature).collect()
@@ -6652,11 +6712,63 @@ pub fn print_mode(cfg: Config, mut prompt: String, resume: bool, json_out: bool)
 mod tests {
     #[test]
     fn chat_question_detection_prefers_ask_tool() {
-        assert!(super::asks_user_in_chat("How do you want to do this?"));
-        assert!(super::asks_user_in_chat("How do u want to do this"));
-        assert!(super::asks_user_in_chat("Done.\nWould you like me to continue"));
-        assert!(!super::asks_user_in_chat("Done. Tests pass."));
-        assert!(!super::asks_user_in_chat(""));
+        use super::asks_user_in_chat as asks;
+        assert!(asks("How do you want to do this?", true));
+        assert!(asks("Done.\nWould you like me to continue", false));
+        assert!(asks("Found it. Should I fix it?", false));
+        // A greeting, a courtesy or a question quoted mid-reply is not a stop.
+        assert!(!asks("Hi! What would you like to work on?", false));
+        assert!(!asks("Done. Let me know if anything looks off.", true));
+        assert!(!asks("The dialog says \"Do you want me to save?\"\nFixed the typo.", true));
+        assert!(!asks("Done. Tests pass.", true));
+        assert!(!asks("", true));
+    }
+
+    #[test]
+    fn promised_actions_are_told_from_finished_replies() {
+        use super::promises_action as p;
+        for s in ["Now let me fix the parser:", "Found the bug. I'll fix it now.", "**Next, I’ll run the tests**", "Let me check main.rs"] {
+            assert!(p(s), "{s}");
+        }
+        for s in ["Fixed the parser. Tests pass.", "Done. Let me know if it recurs.", "The file lets me skip it.", ""] {
+            assert!(!p(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn turns_survive_cut_offs_empty_replies_and_broken_streams() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (200, sse(json!({"content": "part one"}), "length")),
+            2 => (200, sse(json!({"reasoning_content": "hmm"}), "stop")),
+            // Text, then the connection ends with no finish reason.
+            3 => (200, format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"content": "par"}}]}))),
+            4 => (200, sse(json!({"content": "Now let me finish it:"}), "stop")),
+            _ => (200, sse(json!({"content": "All done."}), "stop")),
+        });
+        let mut a = agent(cfg, "stalls");
+        let mut errs = vec![];
+        a.turn("do it".into(), &mut |e| {
+            if let Ev::Error(e) | Ev::Info(e) = e {
+                errs.push(e);
+            }
+        });
+        assert!(errs.is_empty(), "{errs:?}");
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 5);
+        assert!(b[1]["messages"].to_string().contains("cut off at the output limit"));
+        assert!(b[2]["messages"].to_string().contains("last reply was empty"));
+        assert_eq!(b[2]["messages"], b[3]["messages"], "a broken stream is asked again unchanged");
+        assert!(b[4]["messages"].to_string().contains("made no tool call"));
+    }
+
+    #[test]
+    fn a_model_that_never_answers_still_stops() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|_, _| (200, sse(json!({}), "stop")));
+        let mut a = agent(cfg, "stall-cap");
+        a.turn("do it".into(), &mut |_| {});
+        assert_eq!(bodies.lock().unwrap().len(), 4);
     }
 
     #[test]
